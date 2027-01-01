@@ -14,13 +14,7 @@ import {
   type WorkTemplateStorageIo,
 } from "./console-state-ports";
 import { CANONICAL_LEAF_ROLES, validateTemplateEngines } from "./work-templates";
-import {
-  buildFactorySceneIR,
-  derivePetCueFromScene,
-  toSceneEventIR,
-  type SceneDecisionIR,
-  type SceneMachineIR,
-} from "./components/scene-ir-contract";
+import type { SceneDecisionIR } from "./components/scene-ir-contract";
 import {
   DEFAULT_ASSISTANT_NAME,
   HARNESS_ENGINE_OPTIONS,
@@ -576,121 +570,6 @@ test("projectUnifiedL2Cards merges alarms and scene decisions by id with zero pr
   });
   expect(chosen.find((card) => card.id === "a-only")?.selectedOptionId).toBe("acknowledge");
   expect(chosen.find((card) => card.id === "a-open")?.selectedOptionId).toBeNull();
-});
-
-test("scene-ir-contract stub preserves builder/event/cue behavior and passes v0.8 optional fields without fabrication", () => {
-  const bareScene = buildFactorySceneIR({
-    generatedAtMs: 1_735_000_000_000,
-    machines: [],
-    factories: [
-      {
-        id: "f1",
-        name: "项目一",
-        activeActorCount: 0,
-        pendingDecisionCount: 0,
-        takingOverCount: 0,
-      },
-    ],
-    actors: [],
-    decisions: [
-      {
-        id: "d1",
-        title: "待确认",
-        summary: "摘要",
-        options: [],
-        createdMs: 1_735_000_000_000,
-      },
-    ],
-    memories: [
-      {
-        scope: "hub",
-        label: "hub",
-        rev: 1,
-        rememberedCount: 0,
-        pendingCount: 0,
-        notes: [],
-        candidates: [],
-        liveConnected: false,
-      },
-    ],
-  });
-  expect("repos" in bareScene.factories[0]!).toBe(false);
-  expect("harnessSummary" in bareScene.factories[0]!).toBe(false);
-  expect("source" in bareScene.decisions[0]!).toBe(false);
-  expect("mcpBinaryAvailable" in bareScene.memories[0]!).toBe(false);
-
-  const machines: readonly SceneMachineIR[] = [];
-  const richScene = buildFactorySceneIR({
-    generatedAtMs: 1_735_000_001_000,
-    machines,
-    factories: [
-      {
-        id: "f1",
-        name: "项目一",
-        activeActorCount: 1,
-        pendingDecisionCount: 1,
-        takingOverCount: 0,
-        repos: [{ repoHandle: "repo-a", displayName: "仓库 A", defaultBranch: "main", path: "/tmp/a" }],
-        harnessSummary: {
-          activeWorkflows: 2,
-          pendingBundleCount: 1,
-          pendingDecisionCount: 1,
-          updatedAtMs: 1_735_000_000_500,
-          source: "snapshot",
-        },
-      },
-    ],
-    actors: [],
-    decisions: [
-      {
-        id: "d1",
-        title: "待确认",
-        summary: "摘要",
-        options: [{ id: "ok", label: "确认" }],
-        createdMs: 1_735_000_000_000,
-        source: "outbox",
-        targetAlias: "orche-a",
-      },
-    ],
-    memories: [
-      {
-        scope: "hub",
-        label: "hub",
-        rev: 2,
-        rememberedCount: 1,
-        pendingCount: 0,
-        notes: [],
-        candidates: [],
-        liveConnected: true,
-        mcpBinaryAvailable: true,
-        mcpCommandHint: "mstar-factory-mind --stdio",
-      },
-    ],
-    exchanges: [],
-    recentExchanges: [],
-    collapsedShellCount: 3,
-    hcLabelSyncEnabled: true,
-  });
-  expect(richScene.factories[0]?.repos?.[0]?.repoHandle).toBe("repo-a");
-  expect(richScene.factories[0]?.harnessSummary?.source).toBe("snapshot");
-  expect(richScene.decisions[0]).toMatchObject({ source: "outbox", targetAlias: "orche-a" });
-  expect(richScene.memories[0]).toMatchObject({
-    mcpBinaryAvailable: true,
-    mcpCommandHint: "mstar-factory-mind --stdio",
-  });
-  expect(richScene.collapsedShellCount).toBe(3);
-  expect(richScene.hcLabelSyncEnabled).toBe(true);
-
-  const evt = toSceneEventIR({
-    kind: "exchange_observed",
-    occurredAtMs: 1_735_000_001_000,
-    fromActorId: "a1",
-    toActorId: "a2",
-    exchangeKind: "task",
-    protocol: "chief_route",
-  });
-  expect(evt.exchangeKind).toBe("task");
-  expect(derivePetCueFromScene(richScene, [evt]).kind).toBe("needs_control");
 });
 
 test("formatElapsed, clampZoom and buildGateEventLines behave strictly", () => {

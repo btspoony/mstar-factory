@@ -3132,7 +3132,6 @@ function fakeMindcoreHandle(
     code: "UNAVAILABLE" as const,
     message: "unused",
   });
-  const okVoid = async () => ({ ok: true as const, value: undefined });
   return {
     mindId,
     principalId: options.principalId ?? "hub-chief",

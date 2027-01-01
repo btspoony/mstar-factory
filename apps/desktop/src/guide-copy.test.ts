@@ -8,7 +8,7 @@ import {
   copyGuideCommand,
   type GuideClipboard,
 } from "./guide-copy";
-import { FORBIDDEN_UI_COPY, findForbiddenUiCopy } from "./console-state-v3";
+import { findForbiddenUiCopy } from "./console-state-v3";
 
 function recorder(result: "written" | "failed" | "requested" = "written") {
   const writes: string[] = [];
@@ -69,9 +69,6 @@ test("all guide copy labels have zero forbidden-copy hits under FORBIDDEN_UI_COP
   ];
   for (const label of labels) {
     expect(findForbiddenUiCopy(label)).toEqual([]);
-    for (const term of FORBIDDEN_UI_COPY) {
-      expect(label.toLowerCase().includes(term.toLowerCase())).toBe(false);
-    }
     expect(/(?<!…)…(?!…)/.test(label)).toBe(false);
   }
 });

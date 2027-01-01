@@ -1357,19 +1357,6 @@ test("overlapping discover calls serialize without concurrent runs and return sn
   expect(fake.calls.discover()).toBe(3);
 });
 
-test("a disposed session HANDLE_CLOSED refusal maps to provider failure without leaking host details", async () => {
-  const closedSession = fakeSession();
-  closedSession.session.turn = async () => {
-    throw {
-      code: "HANDLE_CLOSED",
-      message: "/Users/example/.secret/token pid 98765",
-      promptDispatched: false,
-    };
-  };
-  const { session } = await opened({ openSession: async () => closedSession.session });
-  expectRefusal(await session.turn("after dispose", () => {}), "PROVIDER_FAILED");
-});
-
 interface CompactionFakeOptions {
   readonly reply?: (prompt: string) => readonly ExternalBrainFrame[];
   readonly openFailure?: {

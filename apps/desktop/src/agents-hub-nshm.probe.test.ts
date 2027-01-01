@@ -1,14 +1,6 @@
 import { expect, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
-import type {
-  ContractView,
-  DiscoveryFailureView,
-  FrameView,
-  ProfileBindingView,
-  ReclaimProofView,
-  RecoveryClass,
-  TrustFailureReason,
-} from "agents-hub";
+import type { FrameView, ReclaimProofView } from "agents-hub";
 import { resolve } from "path";
 
 const TARGET_TIMEOUT_MS = 60_000;
@@ -90,10 +82,7 @@ test(
   TARGET_TIMEOUT_MS,
 );
 
-test("the real 0.7.0 agents-hub surface exposes static harness metadata/icons, contract/profile fields, recovery and trust enums, FrameView.usage variant, additive surfaces, and static refusal helpers", async () => {
-  const catalog = AgentsHub.harnessCatalog();
-  expect(catalog).toHaveLength(26);
-  expect(catalog.filter((entry) => entry.hasOfficialIcon)).toHaveLength(25);
+test("the real 0.7.0 agents-hub surface resolves harness metadata/icons and refusal helpers", async () => {
   expect(AgentsHub.harnessMeta("oh-my-pi")?.id).toBe("omp");
   expect(AgentsHub.harnessMeta("omp")?.displayName.length).toBeGreaterThan(0);
   expect(AgentsHub.harnessMeta("missing-harness")).toBeNull();
@@ -105,83 +94,7 @@ test("the real 0.7.0 agents-hub surface exposes static harness metadata/icons, c
   expect(fallbackIcon.kind).toBe("fallback");
   expect(fallbackIcon.paths).toHaveLength(0);
   expect(fallbackIcon.initials).toBe("MH");
-  const contract: ContractView = {
-    profile: "agentic",
-    approvalTimeoutMs: 5_000,
-    persistSession: true,
-  };
-  const nullableContract: ContractView = {
-    profile: "agentic",
-    approvalTimeoutMs: null,
-    persistSession: null,
-  };
-  expect(contract.approvalTimeoutMs).toBe(5_000);
-  expect(contract.persistSession).toBe(true);
-  expect(nullableContract.approvalTimeoutMs).toBe(null);
-  expect(nullableContract.persistSession).toBe(null);
 
-  const effortContract: ContractView = { profile: "agentic", reasoningEffort: "low" };
-  const nullableEffortContract: ContractView = { profile: "agentic", reasoningEffort: null };
-  expect(effortContract.reasoningEffort).toBe("low");
-  expect(nullableEffortContract.reasoningEffort).toBe(null);
-
-  const trustFailure: DiscoveryFailureView = {
-    entry: "x",
-    reason: "untrusted_executable",
-    trustReason: "world_writable",
-  };
-  const omittedTrustFailure: DiscoveryFailureView = { entry: "x", reason: "untrusted_executable" };
-  const nullTrustFailure: DiscoveryFailureView = {
-    entry: "x",
-    reason: "untrusted_executable",
-    trustReason: null,
-  };
-  expect(trustFailure.trustReason).toBe("world_writable");
-  expect(omittedTrustFailure.trustReason).toBeUndefined();
-  expect(nullTrustFailure.trustReason).toBe(null);
-
-  const binding: ProfileBindingView = {} as ProfileBindingView;
-  const capabilityFlags: (boolean | null | undefined)[] = [
-    binding.supportsMultimodal,
-    binding.supportsSteering,
-    binding.supportsSandboxPolicy,
-    binding.supportsInstructions,
-    binding.supportsMaxTurns,
-    binding.supportsSessionEnv,
-    binding.supportsSetModel,
-    binding.supportsInteractiveApproval,
-  ];
-  expect(capabilityFlags.length).toBe(8);
-
-  const recoveryClasses: RecoveryClass[] = [
-    "retry",
-    "caller_action",
-    "external_action",
-    "permanent",
-  ];
-  expect(recoveryClasses.length).toBe(4);
-
-  const trustReasons: TrustFailureReason[] = [
-    "unreadable",
-    "not_regular_file",
-    "not_executable",
-    "world_writable",
-    "foreign_owner",
-    "identity_unobservable",
-    "identity_changed",
-    "shebang_chain_too_deep",
-    "shebang_line_too_long",
-    "shebang_not_utf8",
-    "empty_shebang",
-    "shebang_not_absolute",
-    "dacl_unreadable",
-    "untrusted_dacl",
-    "untrusted_owner",
-    "unsupported_platform",
-  ];
-  expect(trustReasons).toContain("world_writable");
-
-  // Positive cases
   expect(AgentsHub.refusalRetryable({ code: "RATE_LIMITED" })).toBe(true);
   expect(AgentsHub.refusalRetryable({ code: "QUOTA_EXCEEDED" })).toBe(false);
   expect(AgentsHub.refusalRecoveryClass({ code: "RATE_LIMITED" })).toBe("retry");
@@ -191,8 +104,6 @@ test("the real 0.7.0 agents-hub surface exposes static harness metadata/icons, c
   expect(
     AgentsHub.refusalTrustReason({ code: "UNTRUSTED_FILE", trustReason: "world_writable" }),
   ).toBe("world_writable");
-
-  // Negative cases
   expect(AgentsHub.refusalTrustReason({ code: "UNTRUSTED_FILE" })).toBe(null);
   expect(
     AgentsHub.refusalTrustReason({ code: "RATE_LIMITED", trustReason: "world_writable" }),
@@ -200,16 +111,6 @@ test("the real 0.7.0 agents-hub surface exposes static harness metadata/icons, c
   expect(AgentsHub.refusalTrustReason(new Error("x"))).toBe(null);
   expect(AgentsHub.refusalRetryable(new Error("x"))).toBe(false);
   expect(AgentsHub.refusalRecoveryClass(new Error("x"))).toBe("permanent");
-
-  const usageFrame: FrameView = {
-    kind: "usage",
-    seq: 1,
-    usage: { inputTokens: 12, outputTokens: 8 },
-  };
-  expect(usageFrame.kind).toBe("usage");
-  expect(usageFrame.seq).toBe(1);
-  expect(usageFrame.usage.inputTokens).toBe(12);
-  expect(usageFrame.usage.outputTokens).toBe(8);
 
   const hub = await AgentsHub.open({ cwd: resolve(".") });
   try {

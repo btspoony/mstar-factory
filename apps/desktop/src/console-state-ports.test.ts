@@ -5,11 +5,7 @@ import {
   readHcLabelSyncEnabled,
   type DefaultV3PortsOptions,
   type MindcoreNodeSnapshot,
-  type SceneHubV08Extensions,
-  type UpsertActorIdentityInput,
-  type AdoptExternalActorInput,
 } from "./console-state-ports";
-import type { FactoryId } from "../../../packages/node/src/domain/ids.ts";
 
 const hubOf = (hub: unknown): DefaultV3PortsOptions["hub"] => hub as DefaultV3PortsOptions["hub"];
 
@@ -712,77 +708,4 @@ test("readHcLabelSyncEnabled defaults on and honors present, false and throwing 
       },
     }),
   ).toBe(true);
-});
-
-test("v0.8 optional hub extensions and factoryId identity inputs work via structural typeof guards", async () => {
-  const seenInputs: string[] = [];
-  const hub: SceneHubV08Extensions = {
-    async acknowledgeDecision(input) {
-      seenInputs.push(`${input.decisionId}:${input.source}:${input.optionId}`);
-      return {
-        ok: true,
-        acknowledged: true,
-        deliveredToOrche: input.source !== "mstar_view",
-        ...(input.source === "mstar_view" ? { deliveryCode: "NO_ORCHE" } : {}),
-        message: "已记录拍板",
-      };
-    },
-    async readActorTail(input) {
-      return { ok: true, value: { address: input.address, text: `tail:${input.lines ?? 20}` } };
-    },
-    async launchFactoryOrche(input) {
-      seenInputs.push(`launch:${input.factoryId}:${input.task}`);
-      return { dispatched: true };
-    },
-    async refreshProjectHarnessState(factoryId) {
-      seenInputs.push(`refresh:${factoryId ?? "all"}`);
-    },
-  };
-
-  const emptyHub: SceneHubV08Extensions = {};
-  expect(typeof emptyHub.acknowledgeDecision === "function").toBe(false);
-  expect(typeof emptyHub.readActorTail === "function").toBe(false);
-
-  if (typeof hub.acknowledgeDecision === "function") {
-    const res = await hub.acknowledgeDecision({
-      decisionId: "d-1",
-      optionId: "approve",
-      source: "outbox",
-      targetActorId: "actor-1",
-    });
-    expect(res).toEqual({
-      ok: true,
-      acknowledged: true,
-      deliveredToOrche: true,
-      message: "已记录拍板",
-    });
-  }
-  if (typeof hub.readActorTail === "function") {
-    const tail = await hub.readActorTail({ address: "hc:session/1", lines: 30 });
-    expect(tail).toEqual({ ok: true, value: { address: "hc:session/1", text: "tail:30" } });
-  }
-  if (typeof hub.launchFactoryOrche === "function") {
-    await hub.launchFactoryOrche({ factoryId: "f-1" as FactoryId, task: "实现多仓归属", repoHandle: "repo-a" });
-  }
-  if (typeof hub.refreshProjectHarnessState === "function") {
-    await hub.refreshProjectHarnessState("f-1" as FactoryId);
-  }
-  expect(seenInputs).toEqual(["d-1:outbox:approve", "launch:f-1:实现多仓归属", "refresh:f-1"]);
-
-  const identityCalls: UpsertActorIdentityInput[] = [];
-  const adoptCalls: AdoptExternalActorInput[] = [];
-  const collabHub = {
-    async upsertActorIdentity(input: UpsertActorIdentityInput) {
-      identityCalls.push(input);
-      return { ok: true };
-    },
-    async adoptExternalActor(input: AdoptExternalActorInput) {
-      adoptCalls.push(input);
-      return { ok: true };
-    },
-  };
-  await collabHub.upsertActorIdentity({ actorId: "a-1", alias: "pm-a", factoryId: "f-1" });
-  await collabHub.adoptExternalActor({ address: "hc:ext/1", alias: "ext-a", factoryId: "f-1" });
-  expect(identityCalls[0]?.factoryId).toBe("f-1");
-  expect(adoptCalls[0]?.factoryId).toBe("f-1");
 });

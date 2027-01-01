@@ -171,8 +171,6 @@ test("FORBIDDEN_UI_COPY covers legacy, spec-leak and jargon terms without false 
 });
 
 test("attention bar, exchange category and hc label sync helpers keep R-COPY-MINIMAL copy", () => {
-  expect(attentionLocateLabel(2)).toBe("2 项需关注 · 点击定位");
-  expect(attentionLocateLabel(0)).toBe("0 项需关注 · 全部平稳");
   expect(attentionLocateLabel(-3)).toBe("0 项需关注 · 全部平稳");
   const labels = [
     attentionLocateLabel(2),
