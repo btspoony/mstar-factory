@@ -8,10 +8,10 @@
 
 | 层级 | 包名或路径 | 职责边界 |
 | --- | --- | --- |
-| 桌面应用层 | `apps/desktop`（`@mstar-factory/desktop`） | NSH TSX 应用壳层（`App.tsx`、`src/components/`）、进程内 Hub 挂载与生命周期、原生模块桥接、主题与偏好管理。运行时配置在 `nsh.json`，主题为 `theme.json`，本地 Rust crate 位于 `ext/`（3 个 NSH 扩展 `updater-native`、`mstar-store`、`factory-exec`，以及独立伴生 stdio MCP 二进制 `mstar-factory-mind`）。 |
+| 桌面应用层 | `apps/desktop`（`@mstar-factory/desktop`） | NSH TSX 应用壳层（`App.tsx`、`src/components/`，含共享 UI 原语 `ui-primitives.tsx`、`BrandMark.tsx` 与 `EngineSwitcher.tsx`）、按阶段调整尺寸的窗口（`src/onboarding-window.ts`）、进程内 Hub 挂载与生命周期、原生模块桥接、主题与偏好管理。运行时配置在 `nsh.json`，主题为 `theme.json`，本地 Rust crate 位于 `ext/`（3 个 NSH 扩展 `updater-native`、`mstar-store`、`factory-exec`，以及独立伴生 stdio MCP 二进制 `mstar-factory-mind`）。 |
 | Hub 领域核心 | `packages/hub`（`@mstar-factory/hub`） | 与 Node 运行时解耦的进程内领域层：`bus.ts` 进程内事件总线、`store.ts` 工厂/单元存储、`scene-ir.ts` 画布场景模型、`canvas-surfaces.ts` 画布表面、`foreman-*.ts`（会话 episode、驻留、意图、告警、时间线与脱敏）、`external-brain-port.ts` 外部驱动引擎端口、`mindcore-port.ts` 记忆端口、`repo-mounts.ts` 仓库挂载记录、`handoff-header.ts` 交接头压缩、`hub-events.ts` 事件收件箱、`release-lock.json` 发布版本锁。仅依赖 `@mstar-factory/node`。 |
 | 共享领域与存储契约 | `packages/node`（`@mstar-factory/node`） | `src/domain/` 导出工厂、单元（cell）、标识符与错误类型；`src/workspace/` 导出 `LeaseDb`（`lease.ts`）、通用 `Store` 接口契约（`store-contract.ts`）、意图日志（`intent-log.ts`）、告警日志（`alarm-log.ts`）、工厂注册表与运行上下文、工厂归档等共享契约。 |
-| 设计契约 | `design-system` | `ux-contract.json` 与 `validate-ux-contract.mjs`、`ux-contract.test.mjs` 定义并测试 UX 契约；运行时桌面颜色令牌由 `apps/desktop/theme.json` 承载，并通过 `apps/desktop/src/design-contract.ts` 与 `DESIGN.md`、`DESIGN.dark.md` 对照检查。 |
+| 设计契约 | `design-system` | `ux-contract.json` 与 `validate-ux-contract.mjs`、`ux-contract.test.mjs` 定义并测试 UX 契约；Tier-2 令牌夹具 `tokens.fixture.json` 由 `sync-tokens-fixture.mjs` 从 `DESIGN.md`/`DESIGN.dark.md` frontmatter（`geometry`、`surfacePatterns`、`primitiveGlobs`）派生并在 `pnpm design:check` 中校验；运行时桌面颜色令牌由 `apps/desktop/theme.json` 承载，并通过 `apps/desktop/src/design-contract.ts` 与 `DESIGN.md`、`DESIGN.dark.md` 对照检查。 |
 | 测试层 | `tests` | `tests/e2e/signed-updater.e2e.ts` 通过根脚本 `pnpm e2e`（`vitest.e2e.config.ts`）验证本地打包应用的签名更新配置、双 Mach-O 白名单载荷与权限边界；`tests/release/` 验证发布清单签名与 `.github/workflows/release.yml` 的门禁脚本。 |
 | CI 与发布编排 | `.github/workflows` | `ci.yml` 在 `ubuntu-latest` 运行静态检查、无头桌面测试、Rust 测试、Hub/Node 测试与 `release-gates`；`macos.yml` 负责 macOS 宿主测试与 ad-hoc 打包检查；`release.yml` 负责 `v<semver>` Tag 的签名、公证与发布。 |
 

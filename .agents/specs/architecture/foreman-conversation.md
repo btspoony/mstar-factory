@@ -6,7 +6,7 @@ Covers the resident `hub_chief` assistant, the single owner-facing timeline, Fac
 
 Live result cards, attachments, voice, screen sharing, multi-chat, feedback/regeneration, task mode, token streaming and a model-callable tool carrier are outside this page. Dynamic OpenUI summary cards are covered only as the assistant timeline's current surface.
 
-Governing records: [Attention Hub](../../adr/implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [external brain runtime](../../adr/implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md) and [continuous timeline proposal](../../adr/proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md).
+Governing records: [Attention Hub](../../adr/implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [external brain runtime](../../adr/implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md) and [continuous timeline](../../adr/implemented/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md).
 
 ## Current state
 

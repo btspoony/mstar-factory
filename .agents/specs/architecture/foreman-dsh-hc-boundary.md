@@ -17,7 +17,7 @@ Governing records: [Foreman boundary](../../adr/implemented/architecture/2026-12
 | Factory | Business SQLite through `mstar-store`, orders, cells, dispatch intents, approvals, gates, alarms, Archive, deterministic orchestration and the collaboration records `actor_identities`/`actor_exchanges` | Run a model loop, spawn/supervise worker terminals, open a second SQLite writer or expose a Hub gateway |
 | `hub_chief` | The single resident owner-facing assistant persona and timeline across factories | Become one assistant per factory, hold credentials or write business state directly |
 | `agents-hub-nshm` | External Harness discovery, model sessions, streaming turns, cancellation and reclamation proof | Own worker terminals, host a generic sandbox or write business SQLite |
-| Hub and Pet | In-process conversation, Canvas/List/Templates/Settings, decisions, alarms and Pet presence over Factory state | Hold a model client or second store |
+| Hub and Pet | In-process conversation, Canvas/Repos/Memory/Team/List/Settings, decisions, alarms and Pet presence over Factory state | Hold a model client or second store |
 | `hc` / Herdr | Worker terminals, process groups, PTYs, labels, settlement and the owner's takeover window | Carry Factory task/gate semantics or host the chief-assistant loop |
 | Worker | One task in an `hc` terminal/worktree, its artifacts and structured evidence | Write the Factory ledger, address peer workers or claim merge authority |
 | Mindcore | Per-factory tenant memory, candidate capture, recall, review/absorb, ingestion and adoption | Serve as Factory's business store or spawn its own Harness child |
@@ -45,7 +45,7 @@ The collaboration kernel extends `factory-exec` only inside that boundary: `read
 
 Multi-foreman exchanges use two zero-LLM tracks. Track 1 is Factory-mediated traffic (chief routing, steer, outbox): every accepted message is persisted to `actor_exchanges` before success is reported — `sendToAlias` after a confirmed send (`chief_route`), `steerActor` after a confirmed steer delivery (`steer`), and outbox ingestion through a durable `onEnvelope` record before ack (`outbox`). Track 2 is an unfiltered read-only `hc events` observation subscription, independent of the attention gate; only `turn`/`status` activity events for non-managed terminals trigger a controlled `read_hc_terminal_tail` whose output passes the strict `<hc from="...">` parser before deduplicated insertion.
 
-The production console renders `SceneRenderer` with `factory-soft-dashboard` and `plain-list`, plus Canvas, List, Templates and Settings views. `HubAssistantPanel` presents the single assistant timeline and OpenUI dynamic summary cards. There is no new-chat surface.
+The production console renders `SceneRenderer` with `factory-soft-dashboard` and `plain-list`, plus Canvas, Repos, Memory, Team (Work Templates), List and Settings views in the `WorkbenchRail`. `HubAssistantPanel` presents the single assistant timeline and OpenUI dynamic summary cards. There is no new-chat surface.
 
 ### Memory path
 

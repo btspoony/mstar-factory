@@ -1,7 +1,7 @@
 ---
 name: design-system
 description: "Use before editing UI styles, tokens, primitives, or layout components in mstar-factory's NSH desktop app: read DESIGN.md, DESIGN.dark.md, apps/desktop/theme.json, and design-system/ux-contract.json. Read-only; no Morning Star CLI required to read."
-sync_commit: "63b6df03bb061ea77c992bf1673f3c0d4912b21f"
+sync_commit: "4227fe7f38069fe568c8e95e32635d8e6632d3fb"
 kind: "design-system"
 covered_paths:
   - "DESIGN.md"
@@ -72,5 +72,5 @@ Run from the repository root after changing tokens, `DESIGN*.md`, `theme.json`, 
 
 - `pnpm design:check` — validates `theme.json` ↔ `DESIGN*.md`, auto-discovers all production `.tsx` files under `apps/desktop/` (with pixel-art raw-color exemption only for `FactoryScene.tsx`), checks Hub contrast, runs the fixture `--check`, and validates `design-system/ux-contract.json`.
 - `node design-system/sync-tokens-fixture.mjs --check` — fails when `design-system/tokens.fixture.json` is not the deterministic derivation of both DESIGN files (run `--write` to regenerate; never edit the fixture).
-- `mstar-harness lint --type design-md .` — validates frontmatter schema (including `geometry` / `surfacePatterns` / `primitiveGlobs`), light/dark parity, `primitiveGlobs` full-repo, WCAG AA contrast across all 8 `components` variants (16 measurements across light + dark), and the completeness audit (`BELOW_MVP`, 13 of 35 items as of 2027-01-01 — see the Completeness audit section in `DESIGN.md` for why each open item is not faked).
+- `mstar-harness lint --type design-md .` — validates frontmatter schema (including `geometry` / `surfacePatterns` / `primitiveGlobs`), light/dark parity, `primitiveGlobs` full-repo, WCAG AA contrast across all 8 `components` variants (16 measurements across light + dark), and the completeness audit (`BELOW_MVP`, 12 of 35 items as of 2027-01-01 — see the Completeness audit section in `DESIGN.md` for why each open item is not faked).
 - `mstar-harness lint --type design-md . --diff-base origin/main` — the CI form; add it locally before opening a PR that touches any consumer `.tsx`.

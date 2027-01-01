@@ -2,7 +2,7 @@
 
 Status: rejected — the proposed PRD §1 rewrite and remote-machine positioning draft were never adopted as a standalone standing record and are superseded by current architecture ADRs and the `HC + mstar-harness` boundary; the original proposal body is frozen for lineage
 Date: 2026-12-02
-Related: [Attention Hub and multi-process Mindcore](../../implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [external brain runtime](../../implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md), [Factory work surfaces](2026-12-13-factory-work-surfaces.md)
+Related: [Attention Hub and multi-process Mindcore](../../implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [external brain runtime](../../implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md), [Factory work surfaces](../../implemented/feature/2026-12-13-factory-work-surfaces.md)
 
 ## v0.4 Direction Update (2026-12-27)
 

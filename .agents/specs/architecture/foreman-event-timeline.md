@@ -6,7 +6,7 @@ Covers the current event path from `hc` and per-factory outbox files into `hub_i
 
 The older per-factory wake producer and its read-view contract are historical context, not the primary production path. Hotline routing, cell session continuity, model-callable tool carriers, distribution and live-provider/device validation are outside this page.
 
-Governing records: [Attention Hub](../../adr/implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [single-process Factory](../../adr/implemented/architecture/2026-12-08-single-process-factory-runtime.md), [external brain runtime](../../adr/implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md), [continuous timeline proposal](../../adr/proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md) and [multi-foreman collab and alias routing](../../adr/implemented/architecture/2026-12-28-multi-foreman-collab-and-alias-routing.md).
+Governing records: [Attention Hub](../../adr/implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [single-process Factory](../../adr/implemented/architecture/2026-12-08-single-process-factory-runtime.md), [external brain runtime](../../adr/implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md), [continuous timeline](../../adr/implemented/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md) and [multi-foreman collab and alias routing](../../adr/implemented/architecture/2026-12-28-multi-foreman-collab-and-alias-routing.md).
 
 ## Current state
 
