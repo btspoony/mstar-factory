@@ -4,6 +4,7 @@ import { AgentsHub } from "agents-hub";
 import {
   createAgentsHubClient,
   enginePriority,
+  recoveryCopy,
   type AgentsHubDiscoveryView,
   type AgentsHubEngineClient,
   type AgentsHubRuntimeView,
@@ -131,18 +132,6 @@ function failureState(error: unknown): EngineChoiceState {
   if (code === "HOST_AUTH_UNAVAILABLE") return "auth_unavailable";
   if (code === "UNTRUSTED_FILE") return "untrusted";
   return "probe_failed";
-}
-
-/** The catalog's own sign-in hint for one entry; empty when the catalog has none. */
-function catalogLoginHint(entry: string): string {
-  const hint = AgentsHub.harnessMeta(entry)?.loginHint ?? "";
-  return hint;
-}
-
-/** The command the catalog hint names in backticks, or null; never invented here. */
-function catalogCommand(entry: string): string | null {
-  const match = /`([^`\n]+)`/.exec(catalogLoginHint(entry));
-  return match === null ? null : match[1];
 }
 
 /** In-settings engine selector: split-grid bounded parallel probes by curated priority,
@@ -278,6 +267,12 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
   const selectedRow = (): SwitcherRow | null =>
     rows().find((row) => row.entry === selectedEntry()) ?? null;
 
+  const recoveryRow = (): SwitcherRow | null => {
+    const selected = selectedRow();
+    if (selected !== null && BLOCKED_STATE[selected.state]) return selected;
+    return rows().find((row) => BLOCKED_STATE[row.state]) ?? null;
+  };
+
   const applySelected = (): void => {
     const row = selectedRow();
     if (row === null || row.state !== "ready" || applying()) return;
@@ -333,11 +328,24 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
         <View class="min-w-0 flex-row items-center gap-1.5">
           <EngineBadgeMark entry={row.entry} size={20} tone={selected ? "accent" : "ink-dim"} />
           <Text
+            testID={`engine-switcher-name-${row.entry}`}
             style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
             class={`min-w-0 flex-1 text-(length:--text-ui) font-semibold ${selected ? "text-accent" : "text-ink"}`}
           >
             {agentName(row.entry)}
           </Text>
+        </View>
+        <View class="min-w-0 flex-row items-center gap-1">
+          {protocol.length > 0 ? (
+            <Text
+              testID={`engine-switcher-protocol-${row.entry}`}
+              style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+              class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim"
+            >
+              {protocol}
+            </Text>
+          ) : null}
+          {protocol.length > 0 ? <View class="self-stretch w-px shrink-0 bg-edge-strong" /> : null}
           {current ? (
             <View
               testID={`engine-switcher-current-${row.entry}`}
@@ -347,22 +355,25 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
               <Text class="text-(length:--text-label) font-semibold text-accent">当前使用</Text>
             </View>
           ) : null}
-        </View>
-        <View class="min-w-0 flex-row items-center gap-1">
-          {protocol.length > 0 ? (
-            <Text
-              style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
-              class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim"
-            >
-              {protocol}
-            </Text>
-          ) : null}
-          {protocol.length > 0 ? <View class="self-stretch w-px shrink-0 bg-edge-strong" /> : null}
-          <View testID={`engine-switcher-state-${row.entry}`} class="shrink-0 flex-row items-center gap-1">
-            <Text class={`text-(length:--text-label) font-semibold ${tone}`}>
-              {STATE_GLYPH[row.state]}
-            </Text>
-            <Text class={`text-(length:--text-label) font-semibold ${tone}`}>{status}</Text>
+          <View
+            testID={`engine-switcher-state-${row.entry}`}
+            accessibilityLabel={status}
+            class="shrink-0 flex-row items-center gap-1"
+          >
+            {row.state === "ready" ? (
+              <View
+                testID={`engine-switcher-ready-dot-${row.entry}`}
+                accessibilityElementsHidden
+                class="min-h-2 min-w-2 shrink-0 rounded-(--radius-full) bg-positive"
+              />
+            ) : (
+              <>
+                <Text class={`text-(length:--text-label) font-semibold ${tone}`}>
+                  {STATE_GLYPH[row.state]}
+                </Text>
+                <Text class={`text-(length:--text-label) font-semibold ${tone}`}>{status}</Text>
+              </>
+            )}
           </View>
         </View>
       </Button>
@@ -447,8 +458,9 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
   );
 
   const recovery = (row: SwitcherRow) => {
-    const hint = catalogLoginHint(row.entry);
-    const command = catalogCommand(row.entry);
+    const copy = recoveryCopy(row.entry, row.state);
+    if (copy === null) return null;
+    const command = copy.command;
     const feedback = copyFeedback()?.entry === row.entry ? copyFeedback()!.result : null;
     const alert =
       feedback === "failed"
@@ -457,15 +469,22 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
           ? COPY_UNCONFIRMED_LABEL
           : null;
     return (
-      <View testID={`engine-switcher-recovery-${row.entry}`} class="gap-1.5 pt-1">
-        {hint.length > 0 ? (
-          <Text
-            testID={`engine-switcher-recovery-hint-${row.entry}`}
-            class="text-(length:--text-label) leading-[1.5] text-ink-dim"
-          >
-            {hint}
-          </Text>
-        ) : null}
+      <View
+        testID={`engine-switcher-recovery-${row.entry}`}
+        class="gap-1.5 rounded-(--radius-sm) border border-warn bg-surface-raised px-3 py-2"
+      >
+        <Text
+          testID={`engine-switcher-recovery-title-${row.entry}`}
+          class="text-(length:--text-label) font-semibold text-ink"
+        >
+          {copy.title}
+        </Text>
+        <Text
+          testID={`engine-switcher-recovery-hint-${row.entry}`}
+          class="text-(length:--text-label) leading-[1.5] text-ink-dim"
+        >
+          {copy.step}
+        </Text>
         {command === null ? null : (
           <View class="gap-1">
             <View class="flex-row items-center gap-2 rounded-(--radius-xs) border border-edge bg-code-bg pl-2.5 pr-1 py-1">
@@ -531,16 +550,63 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
             </Text>
           ) : null}
         </View>
-        <View class="flex-row items-center gap-1">
-          <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
-            {STATE_GLYPH[row.state]}
-          </Text>
-          <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
-            {STATE_TEXT[row.state]}
-          </Text>
+        <View
+          testID={`engine-switcher-detail-state-${row.entry}`}
+          accessibilityLabel={STATE_TEXT[row.state]}
+          class="flex-row items-center gap-1"
+        >
+          {row.state === "ready" ? (
+            <View accessibilityElementsHidden class="min-h-2 min-w-2 shrink-0 rounded-(--radius-full) bg-positive" />
+          ) : (
+            <>
+              <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
+                {STATE_GLYPH[row.state]}
+              </Text>
+              <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
+                {STATE_TEXT[row.state]}
+              </Text>
+            </>
+          )}
         </View>
         <Text class="text-(length:--text-label) leading-[1.5] text-ink-dim">{STATE_HINT[row.state]}</Text>
-        {BLOCKED_STATE[row.state] ? recovery(row) : null}
+      </View>
+    );
+  };
+
+  const readyLegend = () => (
+    <View
+      testID="engine-switcher-ready-legend"
+      class="shrink-0 flex-row items-center justify-between gap-2 px-3 pb-2 pt-1"
+    >
+      <View class="flex-row items-center gap-1.5">
+        <View class="min-h-2 min-w-2 shrink-0 rounded-(--radius-full) bg-positive" />
+        <Text class="text-(length:--text-label) text-ink-dim">已就绪</Text>
+      </View>
+      <Text class="text-(length:--text-label) text-ink-dim">仅列出本机已安装的驱动引擎</Text>
+    </View>
+  );
+
+  /** p1 Tab 5 Option A: a flat top-line environment summary above the settings hint. */
+  const environmentSummary = () => {
+    const ready = rows().filter((row) => row.state === "ready").length;
+    const attention = blockedRows().length;
+    return (
+      <View class="shrink-0 px-4">
+        <View testID="engine-switcher-summary" class="gap-1.5 border-t border-edge pt-3 pb-2">
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="flex-row items-center gap-1.5">
+              <MiniIcon name="desk" />
+              <Text class="text-(length:--text-label) font-semibold text-ink">本机环境</Text>
+            </View>
+            <Text testID="engine-switcher-summary-counts" class="shrink-0 text-(length:--text-label) text-ink-dim">
+              {`已就绪 ${ready} · 需处理 ${attention}`}
+            </Text>
+          </View>
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-(length:--text-label) text-ink-dim">切换范围</Text>
+            <Text class="text-(length:--text-label) text-ink">之后的新任务</Text>
+          </View>
+        </View>
       </View>
     );
   };
@@ -550,8 +616,6 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
     rows().filter((row) => row.state === "ready" || row.state === "pending" || row.state === "checking");
   const blockedRows = () =>
     rows().filter((row) => row.state === "auth_unavailable" || row.state === "untrusted" || row.state === "probe_failed");
-  const currentName = () =>
-    props.currentEngineId === null ? "未设置" : agentName(props.currentEngineId);
   const choicesView = () => {
     const usable = usableRows();
     const blocked = blockedRows();
@@ -621,14 +685,15 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
                   selectedDetail(selectedRow()!)
                 )}
               </Scroll>
+              {rows().length > 0 ? environmentSummary() : null}
               <View class="shrink-0 gap-1.5 border-t border-edge px-4 pt-2 pb-3">
-                <View class="min-w-0 flex-row items-center justify-center gap-1.5">
-                  <MiniIcon name="laptop" />
+                <View testID="engine-switcher-hint" class="min-w-0 flex-row items-center justify-center gap-1.5">
+                  <MiniIcon name="info" testID="engine-switcher-hint-icon" />
                   <Text
                     style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
                     class="min-w-0 text-(length:--text-label) text-ink-dim"
                   >
-                    {`当前使用 ${currentName()}`}
+                    切换不会中断正在执行的任务
                   </Text>
                 </View>
                 <Button
@@ -685,20 +750,26 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
                   </View>
                 </View>
               ) : (
-                <Scroll testID="engine-switcher-scroll" class="min-h-0 flex-1" contentClass="gap-3 px-3 pt-3 pb-3">
-                  {catalogOpen() ? (
-                    <View class="gap-2">
-                      <View class="flex-row items-center justify-between gap-2">
-                        <Text class="text-(length:--text-heading) font-semibold text-ink">全部 26 个驱动引擎</Text>
-                        {rescanButton()}
+                <>
+                  <Scroll testID="engine-switcher-scroll" class="min-h-0 flex-1" contentClass="gap-3 px-3 pt-3 pb-3">
+                    {catalogOpen() ? (
+                      <View class="gap-2">
+                        <View class="flex-row items-center justify-between gap-2">
+                          <Text class="text-(length:--text-heading) font-semibold text-ink">全部 26 个驱动引擎</Text>
+                          {rescanButton()}
+                        </View>
+                        {catalogToggle(false)}
+                        {catalogList()}
                       </View>
-                      {catalogToggle(false)}
-                      {catalogList()}
-                    </View>
-                  ) : (
-                    choicesView()
-                  )}
-                </Scroll>
+                    ) : (
+                      <View class="gap-3">
+                        {choicesView()}
+                        {recoveryRow() === null ? null : recovery(recoveryRow()!)}
+                      </View>
+                    )}
+                  </Scroll>
+                  {!catalogOpen() && recoveryRow() === null ? readyLegend() : null}
+                </>
               )}
             </View>
           </View>

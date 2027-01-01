@@ -7,7 +7,7 @@ import type {
 } from "../agents-hub-engine";
 import { EngineSwitcher } from "./EngineSwitcher";
 
-type Scenario = "normal" | "empty" | "error" | "held";
+type Scenario = "normal" | "allready" | "empty" | "error" | "held";
 
 const scenario = signal<Scenario>("normal");
 const open = signal(true);
@@ -58,7 +58,7 @@ const fakeClient: AgentsHubEngineClient = {
     return {
       runtimes: RUNTIMES,
       notInstalled: [],
-      untrusted: ["kimi"],
+      untrusted: scenario() === "allready" ? [] : ["kimi"],
       probeFailed: [],
       adaptations: [
         { entry: "claude", supportedProfiles: ["agentic"], catalogTier: "unavailable" },
@@ -76,7 +76,7 @@ const fakeClient: AgentsHubEngineClient = {
     if (scenario() === "held") await holdProbe();
     else await Promise.resolve();
     try {
-      if (runtime.entry === "codex") {
+      if (runtime.entry === "codex" && scenario() !== "allready") {
         throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
       }
       return {};
@@ -91,6 +91,7 @@ const fakeClient: AgentsHubEngineClient = {
 
 const FIXTURES: readonly (readonly [Scenario, string])[] = [
   ["normal", "normal"],
+  ["allready", "allready"],
   ["empty", "empty"],
   ["error", "error"],
   ["held", "held"],

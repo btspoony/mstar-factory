@@ -1,12 +1,12 @@
 import { expect, open, test } from "nsh/test";
-import { AgentsHub } from "agents-hub";
+import { recoveryCommand, recoveryCopy } from "../agents-hub-engine";
 import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./EngineSwitcher.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 1360, height: 860 } as const;
-// Confirms the copied text is the catalog-named command; any other text reports failure.
+// Confirms the copied text is the shared recovery command; any other text reports failure.
 const CLIPBOARD = {
-  nsh: { "Clipboard.writeText": (text: string) => Promise.resolve(text === "codex" ? "written" : "failed") },
+  nsh: { "Clipboard.writeText": (text: string) => Promise.resolve(text === "codex login" ? "written" : "failed") },
 } as const;
 const FORBIDDEN_COPY = ["Agents Hub", "大脑", "Foreman 脑"] as const;
 
@@ -53,20 +53,62 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.shows("id:engine-switcher-row-kimi")).toBe(true);
   expect(app.accessibility("id:engine-switcher-row-kimi")?.label).toBe("Kimi Code：未通过信任");
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪", { timeout: 10000 });
-  await app.waitUntil(() => probeList(app.texts()).includes("dsh"), { timeout: 10000 });
+  await app.waitUntil(() => app.accessibility("id:engine-switcher-row-dsh")?.label === "DeepSeek Harness：已就绪", { timeout: 10000 });
+  await app.waitUntil(() => app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：需登录", { timeout: 10000 });
   // Opening the switcher never preselects the current or first engine.
   expect(app.accessibility("id:engine-switcher-row-claude")).toMatchObject({ selected: false });
   expect(app.accessibility("id:engine-switcher-row-codex")).toMatchObject({ selected: false });
   expect(app.enabled("id:engine-switcher-apply")).toBe(false);
   expect(app.shows("id:engine-switcher-detail")).toBe(false);
   expect(app.texts()).toContain("选择已就绪的驱动引擎，确认后生效。");
-  // A single 当前使用 indicator: the footer line plus the current card's badge.
+  // A single 当前使用 indicator: only the current card's badge, never the footer.
   expect(app.texts().some((text) => text.includes("正在使用"))).toBe(false);
   expect(app.texts().filter((text) => text === "当前使用")).toHaveLength(1);
-  expect(app.texts().filter((text) => text === "当前使用 Claude Code")).toHaveLength(1);
+  expect(app.texts().some((text) => text.includes("当前使用 Claude Code"))).toBe(false);
   expect(app.shows("id:engine-switcher-current-claude")).toBe(true);
   expect(app.shows("id:engine-switcher-current-codex")).toBe(false);
   expect(app.texts("id:engine-switcher-current-claude")).toEqual(["当前使用"]);
+  // D-01: the badge lives in the metadata row, leaving the title on its own full-width line.
+  const claudeName = app.layout("id:engine-switcher-name-claude");
+  const claudeBadge = app.layout("id:engine-switcher-current-claude");
+  const claudeProtocol = app.layout("id:engine-switcher-protocol-claude");
+  expect(claudeName).not.toBeNull();
+  expect(claudeBadge).not.toBeNull();
+  expect(claudeProtocol).not.toBeNull();
+  expect(app.texts("id:engine-switcher-name-claude")).toEqual(["Claude Code"]);
+  expect(claudeName!.y + claudeName!.height <= claudeBadge!.y + 1).toBe(true);
+  const protocolMid = claudeProtocol!.y + claudeProtocol!.height / 2;
+  const badgeMid = claudeBadge!.y + claudeBadge!.height / 2;
+  expect(Math.abs(protocolMid - badgeMid)).toBeLessThan(1);
+  // D-04: ready cards weaken to a green dot; blocked cards keep glyph and text.
+  expect(app.shows("id:engine-switcher-ready-dot-claude")).toBe(true);
+  expect(app.texts("id:engine-switcher-state-claude").join("")).toBe("");
+  expect(app.accessibility("id:engine-switcher-state-claude")?.label).toBe("已就绪");
+  expect(app.texts("id:engine-switcher-state-codex")).toEqual(["!需登录"]);
+  // D-02: the first blocked engine renders an amber recovery card in the right column.
+  expect(app.shows("id:engine-switcher-recovery-codex")).toBe(true);
+  expect(app.shows("id:engine-switcher-ready-legend")).toBe(false);
+  const recovery = app.layout("id:engine-switcher-recovery-codex");
+  const listColumn = app.layout("id:engine-switcher-list");
+  expect(recovery).not.toBeNull();
+  expect(listColumn).not.toBeNull();
+  expect(recovery!.clipped).toBe(false);
+  expect(recovery!.x).toBeGreaterThanOrEqual(listColumn!.x);
+  const recoveryStyle = app.viewStyle("id:engine-switcher-recovery-codex");
+  expect((recoveryStyle?.borderWidths ?? []).slice(0, 4).every((width) => width > 0)).toBe(true);
+  // D-05: flat left summary replaces the duplicated footer 当前使用 line.
+  expect(app.shows("id:engine-switcher-summary")).toBe(true);
+  expect(app.texts("id:engine-switcher-summary").join("\n")).toContain("本机环境");
+  expect(app.texts("id:engine-switcher-summary-counts").join("\n")).toContain("已就绪 2 · 需处理 2");
+  expect(app.texts("id:engine-switcher-summary").join("\n")).toContain("切换范围");
+  expect(app.texts("id:engine-switcher-summary").join("\n")).toContain("之后的新任务");
+  const summaryStyle = app.viewStyle("id:engine-switcher-summary");
+  expect(summaryStyle?.borderWidths?.[0] ?? 0).toBeGreaterThan(0);
+  expect(summaryStyle?.borderWidths?.slice(1) ?? []).toEqual([0, 0, 0]);
+  expect(summaryStyle?.cornerRadii ?? []).toHaveLength(0);
+  expect(app.shows("id:engine-switcher-hint")).toBe(true);
+  expect(app.shows("id:engine-switcher-hint-icon")).toBe(true);
+  expect(app.texts("id:engine-switcher-hint").join("\n")).toContain("切换不会中断正在执行的任务");
   expect(maxProbes(app.texts())).toBeGreaterThan(0);
   expect(maxProbes(app.texts())).toBeLessThanOrEqual(2);
   expect(app.texts()).toContain("已安装可用");
@@ -156,22 +198,34 @@ test("clicking a ready row selects it and never resets it to pending or re-probe
   await app.wait(150);
   expect(countProbes(app.texts(), "claude")).toBe(before);
   expect(app.accessibility("id:engine-switcher-row-claude")?.label).toBe("Claude Code：已就绪");
-  expect(app.texts("id:engine-switcher-state-claude")).toEqual(["✓已就绪"]);
+  expect(app.texts("id:engine-switcher-state-claude").join("")).toBe("");
+  expect(app.shows("id:engine-switcher-ready-dot-claude")).toBe(true);
+  expect(app.accessibility("id:engine-switcher-state-claude")?.label).toBe("已就绪");
+  expect(app.texts("id:engine-switcher-detail").join("\n")).not.toContain("✓");
   expect(app.shows("id:engine-switcher-recovery-claude")).toBe(false);
+  expect(app.shows("id:engine-switcher-recovery-codex")).toBe(true);
+  expect(app.shows("id:engine-switcher-ready-legend")).toBe(false);
 });
 
-test("a blocked engine shows the catalog recovery command, copies it and rechecks", async () => {
+test("a blocked engine shows the shared Chinese recovery copy and command, copies it and rechecks", async () => {
   const app = await ready();
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：需登录", { timeout: 10000 });
   await app.press("id:engine-switcher-row-codex");
   await app.waitUntil(() => app.shows("id:engine-switcher-recovery-codex"), { timeout: 10000 });
-  const loginHint = AgentsHub.harnessMeta("codex")?.loginHint ?? "";
-  expect(loginHint.length).toBeGreaterThan(0);
-  expect(app.texts("id:engine-switcher-recovery-hint-codex").join("")).toBe(loginHint);
-  // The command is the one the catalog hint names, never invented here.
-  const command = /`([^`]+)`/.exec(loginHint)?.[1] ?? "";
-  expect(command.length).toBeGreaterThan(0);
-  expect(app.texts("id:engine-switcher-recovery-command-codex")).toEqual([command]);
+  // D-03: same command and concise Chinese step as OnboardingView, never raw catalog English.
+  const shared = recoveryCopy("codex", "auth_unavailable");
+  expect(shared).not.toBeNull();
+  expect(shared!.command).toBe("codex login");
+  expect(recoveryCommand("codex")).toBe("codex login");
+  expect(shared!.step).toContain("Codex");
+  expect(shared!.step).toContain("登录");
+  expect(shared!.step).not.toContain("Run `");
+  expect(app.texts("id:engine-switcher-recovery-hint-codex").join("")).toBe(shared!.step);
+  expect(app.texts("id:engine-switcher-recovery-command-codex")).toEqual(["codex login"]);
+  // The left column keeps only the concise hint; the amber card sits in the right column below the grid.
+  expect(app.texts("id:engine-switcher-detail").join("\n")).toContain("在终端运行命令，登录后重新检查。");
+  expect(app.texts("id:engine-switcher-detail").join("\n")).not.toContain("codex login");
+  expect(app.shows("id:engine-switcher-ready-legend")).toBe(false);
   await app.press("id:engine-switcher-recovery-copy-codex");
   await app.waitUntil(() => app.texts("id:engine-switcher-recovery-copy-codex").includes("已复制"), { timeout: 10000 });
   await app.waitUntil(() => countProbes(app.texts(), "codex") >= 1, { timeout: 10000 });
@@ -182,10 +236,17 @@ test("a blocked engine shows the catalog recovery command, copies it and recheck
   expect(app.accessibility("id:engine-switcher-row-codex")).toMatchObject({ selected: true });
   expectCleanCopy(app.texts());
 
-  // An untrusted discovery row has no runtime; recheck rescans the machine.
+  // An untrusted discovery row has no runtime and no command; recheck rescans the machine.
   await app.waitUntil(() => stateText(app.texts()).includes("discovers:1"), { timeout: 10000 });
   await app.press("id:engine-switcher-row-kimi");
   await app.waitUntil(() => app.shows("id:engine-switcher-recheck-kimi"), { timeout: 10000 });
+  const untrusted = recoveryCopy("kimi", "untrusted");
+  expect(untrusted).not.toBeNull();
+  expect(untrusted!.command).toBeNull();
+  expect(recoveryCommand("kimi")).toBeNull();
+  expect(app.texts("id:engine-switcher-recovery-hint-kimi").join("")).toBe(untrusted!.step);
+  expect(app.shows("id:engine-switcher-recovery-command-kimi")).toBe(false);
+  expect(app.shows("id:engine-switcher-recovery-copy-kimi")).toBe(false);
   await app.press("id:engine-switcher-recheck-kimi");
   await app.waitUntil(() => stateText(app.texts()).includes("discovers:2"), { timeout: 10000 });
   await app.waitUntil(() => app.shows("id:engine-switcher-row-kimi"), { timeout: 10000 });
@@ -235,6 +296,38 @@ test("rescanning while two probes are in flight never exceeds two real probes", 
     { timeout: 10000 },
   );
   expect(maxProbes(app.texts())).toBeLessThanOrEqual(2);
+});
+
+test("an all-ready catalog shows the quiet legend and hides it when the catalog opens", async () => {
+  const app = await ready();
+  await app.press("id:fixture-allready");
+  await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 10000 });
+  await app.press("id:fixture-reopen");
+  await app.waitUntil(
+    () =>
+      app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪" &&
+      app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：已就绪" &&
+      app.accessibility("id:engine-switcher-row-dsh")?.label === "DeepSeek Harness：已就绪",
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:engine-switcher-recovery-codex")).toBe(false);
+  expect(app.shows("id:engine-switcher-ready-legend")).toBe(true);
+  const legend = app.layout("id:engine-switcher-ready-legend");
+  const list = app.layout("id:engine-switcher-list");
+  expect(legend).not.toBeNull();
+  expect(list).not.toBeNull();
+  expect(legend!.clipped).toBe(false);
+  expect(legend!.x).toBeGreaterThanOrEqual(list!.x);
+  expect(legend!.x + legend!.width).toBeLessThanOrEqual(list!.x + list!.width + 1);
+  expect(app.texts("id:engine-switcher-ready-legend").join("\n")).toContain("已就绪");
+  expect(app.texts("id:engine-switcher-ready-legend").join("\n")).toContain("仅列出本机已安装的驱动引擎");
+  expect(app.shows("id:engine-switcher-ready-dot-codex")).toBe(true);
+  expect(app.texts("id:engine-switcher-state-codex").join("")).toBe("");
+  expect(app.texts("id:engine-switcher-summary-counts").join("\n")).toContain("已就绪 3 · 需处理 0");
+  await app.press("id:engine-switcher-catalog-toggle");
+  await app.waitUntil(() => app.shows("id:engine-switcher-catalog-list"), { timeout: 10000 });
+  expect(app.shows("id:engine-switcher-ready-legend")).toBe(false);
+  expectCleanCopy(app.texts());
 });
 
 test("empty and error states stay calm and rescan recovers", async () => {

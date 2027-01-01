@@ -5,6 +5,8 @@ import {
   AGENTS_HUB_ENGINE_DESCRIPTOR,
   createAgentsHubClient,
   createAgentsHubEngine,
+  recoveryCommand,
+  recoveryCopy,
   type AgentsHubDiscoveryView,
   type AgentsHubEngineClient,
   type AgentsHubRuntimeView,
@@ -157,6 +159,19 @@ function userFacingCopy(view: FactoryJourneyViewModel): string {
     view.secondaryAction?.label ?? "",
   ].join("\n");
 }
+
+test("shared recovery helpers expose the codex login command and concise Chinese copy", () => {
+  expect(recoveryCommand("codex")).toBe("codex login");
+  expect(recoveryCommand("kimi")).toBeNull();
+  const copy = recoveryCopy("codex", "auth_unavailable");
+  expect(copy).not.toBeNull();
+  expect(copy!.title).toContain("Codex");
+  expect(copy!.step).toContain("Codex");
+  expect(copy!.step).toContain("登录");
+  expect(copy!.step).not.toContain("Run `");
+  expect(copy!.command).toBe("codex login");
+  expect(recoveryCopy("codex", "ready")).toBeNull();
+});
 
 test("the engine descriptor never exposes an internal library name", () => {
   expect(AGENTS_HUB_ENGINE_DESCRIPTOR).toEqual({
