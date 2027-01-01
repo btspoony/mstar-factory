@@ -1,6 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
 import type { MindcoreCandidateUiPort } from "../console-state-ports";
-import { memoryMcpStatusText, syncKeptMemoryItem } from "./MemoryPanel";
+import { memoryMcpStatusText, memoryNoticeText, syncKeptMemoryItem } from "./MemoryPanel";
 
 const ENTRY = "./ForemanConsole.test-entry.tsx";
 const WIDE = { platform: "macos", width: 1360, height: 860 } as const;
@@ -121,6 +121,11 @@ test("MemoryPanel full-page and drawer variants render empty states and drawer o
 
   await app.press("id:rail-item-memory");
   await app.waitUntil(() => app.shows("id:memory-module-view") && app.shows("id:memory-panel"), { timeout: 10000 });
+  expect(app.shows("id:memory-page-title")).toBe(true);
+  expect(app.texts("id:memory-page-title").join("\n")).toContain("记忆与经验");
+  expect(app.texts("id:memory-page-subtitle").join("\n")).toContain("偏好");
+  expect(app.shows("id:memory-search-input")).toBe(true);
+  expect(app.shows("id:memory-filter-all")).toBe(true);
   expect(app.shows("id:memory-scope-all")).toBe(true);
   expect(app.accessibility("id:memory-scope-all")?.selected).toBe(true);
   expect(app.enabled("id:memory-keep-all")).toBe(false);
@@ -142,6 +147,7 @@ test("MemoryPanel full-page and drawer variants render empty states and drawer o
   await app.press("id:scene-memory-select-factory-1");
   await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
   expect(app.shows("id:memory-panel")).toBe(false);
+  expect(app.shows("id:memory-page-title")).toBe(false);
   expect(app.shows("id:memory-scope-all")).toBe(false);
   expect(app.shows("id:memory-scope-factory-1")).toBe(true);
   expect(app.texts("id:memory-pending-section").join("\n")).toContain("暂无待确认候选。");
@@ -244,6 +250,51 @@ test("MemoryPanel full-page scope tabs, global badge, and honest sync-to-other-p
   expect(app.shows("id:memory-scope-factory-2")).toBe(true);
   expect(app.shows("id:memory-scope-hub")).toBe(true);
 
+  // Kept preferences are the primary section above pending candidates.
+  await app.waitUntil(
+    () => app.texts("id:memory-kept-section").join("\n").includes("喜欢简洁排版") &&
+      app.texts("id:memory-pending-section").join("\n").includes("偏好留白多一点"),
+    { timeout: 10000 },
+  );
+  const keptBox = app.layout("id:memory-kept-section");
+  const pendingBox = app.layout("id:memory-pending-section");
+  expect(keptBox).not.toBeNull();
+  expect(pendingBox).not.toBeNull();
+  expect(keptBox!.y).toBeLessThan(pendingBox!.y);
+
+  // Search filters by item text, then by scope label, case-insensitively.
+  await app.paste("id:memory-search-input", { text: "局域网" });
+  await app.waitUntil(
+    () => app.texts("id:memory-pending-section").join("\n").includes("预览链接优先给局域网直连") &&
+      !app.texts("id:memory-pending-section").join("\n").includes("偏好留白多一点"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:memory-kept-section").join("\n")).not.toContain("喜欢简洁排版");
+  await app.clear("id:memory-search-input");
+  await app.paste("id:memory-search-input", { text: "一号项目" });
+  await app.waitUntil(
+    () => app.texts("id:memory-pending-section").join("\n").includes("偏好留白多一点") &&
+      !app.texts("id:memory-pending-section").join("\n").includes("预览链接优先给局域网直连"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:memory-kept-section").join("\n")).toContain("喜欢简洁排版");
+  await app.clear("id:memory-search-input");
+
+  // Status filter switches between kept-only, pending-only and all.
+  await app.press("id:memory-filter-pending");
+  await app.waitUntil(() => !app.shows("id:memory-kept-section"), { timeout: 10000 });
+  expect(app.shows("id:memory-pending-section")).toBe(true);
+  await app.press("id:memory-filter-kept");
+  await app.waitUntil(
+    () => !app.shows("id:memory-pending-section") && app.shows("id:memory-kept-section"),
+    { timeout: 10000 },
+  );
+  await app.press("id:memory-filter-all");
+  await app.waitUntil(
+    () => app.shows("id:memory-pending-section") && app.shows("id:memory-kept-section"),
+    { timeout: 10000 },
+  );
+
   const allPending = app.texts("id:memory-pending-section").join("\n");
   expect(allPending).toContain("偏好留白多一点");
   expect(allPending).toContain("预览链接优先给局域网直连");
@@ -273,6 +324,8 @@ test("MemoryPanel full-page scope tabs, global badge, and honest sync-to-other-p
   expect(app.texts("id:memory-kept-section").join("\n")).not.toContain("先给结论和效果");
 
   expect(app.shows("id:memory-sync-kept-factory-1-0-factory-2")).toBe(true);
+  // No empty-target fallback button without eligible project targets.
+  expect(app.shows("id:memory-sync-kept-factory-1-0")).toBe(false);
   // Global scope is not offered as an "other project" sync target.
   expect(app.shows("id:memory-sync-kept-factory-1-0-hub")).toBe(false);
   await app.press("id:memory-sync-kept-factory-1-0-factory-2");
@@ -294,7 +347,33 @@ test("memoryMcpStatusText reports ready, unavailable and unknown states honestly
   expect(memoryMcpStatusText(undefined)).not.toContain("可用");
 });
 
-test("MemoryPanel full page wires real MCP three states and command hints per scope, and keeps drawer wiring", async () => {
+test("memoryNoticeText keeps Mindcore and Herdr terms in L2 and softens them in L1", () => {
+  expect(memoryNoticeText(null)).toBeNull();
+  expect(memoryNoticeText("   ")).toBeNull();
+  expect(memoryNoticeText("Mindcore 已同步，Herdr 已连接", false)).toBe("偏好库 已同步，终端 已连接");
+  expect(memoryNoticeText("Mindcore 已同步，Herdr 已连接", true)).toBe("Mindcore 已同步，Herdr 已连接");
+});
+
+test("MemoryPanel full-page hides cross-project sync when no other project scope exists", async () => {
+  const app = await open(ENTRY, {
+    ...WIDE,
+    storage: { "mstar.w2.sceneRendererId": "w2-v08-theme-swap" },
+  });
+  await app.waitUntil(() => app.shows("id:w2-v08-custom-theme"), { timeout: 20000 });
+  await app.press("id:rail-item-memory");
+  await app.waitUntil(() => app.shows("id:memory-panel"), { timeout: 10000 });
+  expect(app.shows("id:memory-scope-fac-v08")).toBe(true);
+  await app.waitUntil(
+    () => app.texts("id:memory-kept-section").join("\n").includes("保持目录约定"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:memory-kept-kept-fac-v08-0")).toBe(true);
+  expect(app.shows("id:memory-sync-kept-fac-v08-0")).toBe(false);
+  expect(app.shows("id:memory-sync-kept-fac-v08-0-hub")).toBe(false);
+  expect(app.texts("id:memory-kept-section").join("\n")).not.toContain("同步到其他项目");
+});
+
+test("MemoryPanel full page hides the MCP banner in L1, wires real MCP three states in L2, and keeps drawer wiring", async () => {
   const app = await open(ENTRY, {
     ...WIDE,
     storage: { "mstar.p2.fullConsoleCapture": "1" },
@@ -306,8 +385,22 @@ test("MemoryPanel full page wires real MCP three states and command hints per sc
 
   await app.press("id:rail-item-memory");
   await app.waitUntil(() => app.shows("id:memory-panel"), { timeout: 10000 });
+  // Boss L1 hides MCP/stdio internals completely.
+  expect(app.shows("id:memory-denoise-banner")).toBe(false);
+  expect(app.shows("id:memory-denoise-hint")).toBe(false);
+  expect(app.shows("id:memory-version-status")).toBe(false);
+  expect(app.shows("id:memory-mcp-status")).toBe(false);
+  expect(app.shows("id:memory-mcp-hint")).toBe(false);
+  const l1Text = app.texts("id:memory-panel").join("\n");
+  expect(l1Text).not.toContain("Mindcore");
+  expect(l1Text).not.toContain("MCP");
+  expect(l1Text).not.toContain("stdio");
+
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === true, { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:memory-denoise-banner"), { timeout: 10000 });
   expect(app.texts("id:memory-denoise-hint").join("\n")).toContain("已去噪：仅沉淀规矩/决定/纠偏");
-  expect(app.texts("id:memory-version-status").join("\n")).toContain("0.6.2");
+  expect(app.texts("id:memory-version-status").join("\n")).toContain("Mindcore 0.6.2");
 
   // Scope factory-1: binary ready + real command hint + live connection from sceneIr().memories.
   await app.press("id:memory-scope-factory-1");
@@ -336,12 +429,8 @@ test("MemoryPanel full page wires real MCP three states and command hints per sc
     { timeout: 10000 },
   );
   expect(app.texts("id:memory-mcp-status").join("\n")).toBe("mstar-factory-mind MCP：状态未提供");
-  // Layer 1 boss surface keeps raw Mindcore jargon out (shared console contract).
-  expect(app.texts().join("\n")).not.toContain("Mindcore");
 
   await app.press("id:memory-scope-factory-1");
-  await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === true, { timeout: 10000 });
   await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:scene-actor-select-p2-orche"), { timeout: 10000 });
   await enterSubCanvas(app, "p2-orche");
