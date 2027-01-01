@@ -661,11 +661,11 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <Text class="text-(length:--text-copy) text-ink">曜石黑</Text>
             <View testID="settings-appearance-swatches" class="flex-row items-center gap-1.5">
-              <View class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-canvas-bg" />
-              <View class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-surface" />
-              <View class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-surface-raised" />
-              <View class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-edge" />
-              <View class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-accent" />
+              <View accessibilityElementsHidden class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-canvas-bg" />
+              <View accessibilityElementsHidden class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-surface" />
+              <View accessibilityElementsHidden class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-surface-raised" />
+              <View accessibilityElementsHidden class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-edge" />
+              <View accessibilityElementsHidden class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-accent" />
             </View>
           </View>
         </View>

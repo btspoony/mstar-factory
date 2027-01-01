@@ -1,6 +1,7 @@
 import { Scroll, Text, View, type Accessor } from "nsh";
 import { Button } from "nsh/base";
 import { AppearanceSettings } from "./AppearanceSettings";
+import { DecorativeGlyph } from "./OnboardingView";
 import type { LoginState } from "../login";
 import {
   LOGIN_TEXT,
@@ -103,7 +104,9 @@ export function ReadinessHull(props: ReadinessHullProps) {
             onPress={props.onToggleSettings}
             class={`min-h-9 self-start items-center justify-center rounded-(--radius-sm) border border-edge px-3 py-1 ${focusRing}`}
           >
-            <Text class="text-(length:--text-label) text-ink-dim">‹ 返回</Text>
+            <Text class="text-(length:--text-label) text-ink-dim">
+              <DecorativeGlyph glyph="‹ " />返回
+            </Text>
           </Button>
           <Text testID="settings-title" class="text-(length:--text-heading) font-semibold text-ink">
             设置
