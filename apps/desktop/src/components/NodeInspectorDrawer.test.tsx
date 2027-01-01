@@ -67,7 +67,6 @@ test("brief mode displays 5 boss elements, zero-preselection inline L2 card, and
   expect(texts).toContain("研发主管 · 已耗时 12:34");
   expect(texts).not.toContain("在 Herdr 中接管");
   expect(texts).not.toContain("在浏览器打开 MStar View");
-  // Five L1 elements: identity, one-line conclusion, next action, exit action, expand details.
   for (const id of [
     "id:inspector-tab-brief",
     "id:inspector-tab-mind",
@@ -86,11 +85,9 @@ test("brief mode displays 5 boss elements, zero-preselection inline L2 card, and
   const exitText = app.texts("id:inspector-footer-close").join(" ");
   expect(exitText).toContain("Esc");
   expect(exitText).toMatch(/退出|关闭/);
-  // Close controls are deduplicated to the header glyph plus the bottom exit action.
   expect(app.count("id:inspector-close")).toBe(1);
   expect(app.count("id:inspector-footer-close")).toBe(1);
   expect(app.count("id:mind-footer-close")).toBe(0);
-  // Technical fields stay out of the L1 brief until details expand.
   expect(app.shows("id:brief-tech-body")).toBe(false);
   expect(app.shows("id:external-terminal-tail-section")).toBe(false);
   expect(app.shows("id:project-mcp-status")).toBe(false);
@@ -137,14 +134,12 @@ test("detailMode auto-expands technical details and takingOver switches button t
   expect(app.texts()).toContain("打开在线预览 · MStar View");
   expect(app.texts().join("\n")).toContain("我来亲自接手 · Herdr");
 
-  // Manual toggle still collapses while detailMode is on.
   await app.press("id:brief-tech-toggle");
   await app.waitUntil(() => !app.shows("id:brief-tech-body"), { timeout: 10000 });
   await app.press("id:brief-tech-toggle");
   await app.waitUntil(() => app.shows("id:brief-tech-body"), { timeout: 10000 });
 
   await app.press("id:harness-toggle-detail");
-  // Manual open state is preserved when detailMode closes; user can still collapse manually.
   await app.press("id:brief-tech-toggle");
   await app.waitUntil(() => !app.shows("id:brief-tech-body"), { timeout: 10000 });
 
@@ -209,14 +204,12 @@ test("expanding technical details reveals L2 technical fields, single terminal t
   await app.waitUntil(() => app.shows("id:brief-tech-body"), { timeout: 10000 });
 
   const joined = app.texts("id:node-inspector-drawer").join("\n");
-  // L2 technical detail contract: mstar.alias / engine / device / MCP / tool calls / usage + recent tool calls + terminal tail.
   for (const label of ["mstar.alias", "驱动引擎", "执行设备", "MCP", "工具调用", "用量", "最近工具调用"]) {
     expect(joined).toContain(label);
   }
   expect(app.shows("id:usage-view-section")).toBe(true);
   expect(app.shows("id:tool-call-update-section")).toBe(true);
   expect(app.shows("id:external-terminal-tail-section")).toBe(true);
-  // Single terminal tail only; the old second "终端尾行（有界）" copy is gone.
   expect((joined.match(/终端尾行/g) ?? []).length).toBe(1);
   expect(joined).toContain("hc://local/mstar-factory/t3a1");
   expect(joined).toContain("packages/hub/src/inbox-store.ts");
@@ -602,7 +595,6 @@ test("empty pair history resolves aliases from actor identity and pair.bidirecti
 
 test("Level 1 context follow and jump peer relative to sub-canvas owner for both ID orderings", async () => {
   const app = await ready();
-  // Case 1: actorAId is peer a-peer (< owner b-owner); owner context is b-owner.
   await app.press("id:harness-sub-peer-a");
   await app.waitUntil(() => app.texts("id:collab-follow").join("") === "@peer-a 跟进", { timeout: 10000 });
   expect(app.texts("id:collab-open-peer").join("")).toBe("进入 @peer-a ↗");
@@ -610,7 +602,6 @@ test("Level 1 context follow and jump peer relative to sub-canvas owner for both
   await app.press("id:collab-open-peer");
   await app.waitUntil(() => app.texts("id:probe-event").join("").includes("event:subcanvas:a-peer"), { timeout: 10000 });
 
-  // Case 2: actorAId is peer z-peer (> owner a-owner); owner context is a-owner.
   await app.press("id:harness-sub-peer-z");
   await app.waitUntil(() => app.texts("id:collab-follow").join("") === "@peer-z 跟进", { timeout: 10000 });
   expect(app.texts("id:collab-open-peer").join("")).toBe("进入 @peer-z ↗");
@@ -618,7 +609,6 @@ test("Level 1 context follow and jump peer relative to sub-canvas owner for both
   await app.press("id:collab-open-peer");
   await app.waitUntil(() => app.texts("id:probe-event").join("").includes("event:subcanvas:z-peer"), { timeout: 10000 });
 
-  // Non-root child peer cannot be drilled into via openActorSubCanvas fallback.
   await app.press("id:harness-sub-child");
   await app.waitUntil(() => app.texts("id:collab-follow").join("") === "@child-b 跟进", { timeout: 10000 });
   expect(app.shows("id:collab-open-peer")).toBe(false);
@@ -735,7 +725,6 @@ test("controlled hc label sync prefers host prop over local shadow and reports t
   await app.waitUntil(() => app.texts("id:hc-label-sync-status")[0] === "关闭", { timeout: 10000 });
   expect(app.texts("id:probe-event").join("")).toContain("event:hc-change:false");
 
-  // Simulates a Settings toggle on the host after the drawer already toggled once.
   await app.press("id:harness-external-hc");
   await app.waitUntil(() => app.texts("id:hc-label-sync-status")[0] === "开启", { timeout: 10000 });
 

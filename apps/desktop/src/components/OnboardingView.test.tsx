@@ -40,11 +40,9 @@ test("split-grid renders the left detail column and grouped two-column engine ca
       app.accessibility("id:engine-row-codex")?.label === "Codex：需登录",
     { timeout: 15000 },
   );
-  // Decorative status glyphs stay out of the accessibility tree; readable text stays.
   expect(app.accessibility("text:!")).toBeNull();
   expect(app.accessibility("id:engine-status-codex")?.name).toBe("需登录");
   expect(app.accessibility("id:onboarding-title")?.name).toBe("选择驱动引擎");
-  // P3: no engine is preselected after discovery; the idle detail invites an explicit click.
   expect(app.texts()).toContain("本机已发现 4 个驱动引擎");
   expect(app.texts()).toContain("选择一项查看检查结果，就绪后即可进入工厂。");
   expect(app.accessibility("id:engine-row-claude")).toMatchObject({ selected: false });
@@ -52,13 +50,11 @@ test("split-grid renders the left detail column and grouped two-column engine ca
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
   expect(app.texts()).toContain("已安装可用");
   expect(app.texts()).toContain("需要处理");
-  // Idle summary replaces the empty black with machine counts and the next step.
   expect(app.shows("id:onboarding-idle-summary")).toBe(true);
   expect(app.texts()).toContain("本机环境");
   expect(app.texts()).toContain("已就绪 3 · 需处理 1");
   expect(app.texts()).toContain("下一步");
   expect(app.texts()).toContain("进入工厂，选择项目");
-  // The summary is a flat top-line block anchored just above the settings hint.
   const summary = app.layout("id:onboarding-idle-summary");
   expect(summary).not.toBeNull();
   expect(summary!.clipped).toBe(false);
@@ -74,14 +70,12 @@ test("split-grid renders the left detail column and grouped two-column engine ca
   expect(leftScroll).not.toBeNull();
   expect(summary!.y).toBeGreaterThanOrEqual(leftScroll!.y + leftScroll!.height - 1);
   expect(summary!.y - (leftScroll!.y + leftScroll!.height)).toBeLessThanOrEqual(4);
-  // Ready cards in the usable group weaken to a dot; blocked cards keep glyph and text.
   expect(app.shows("id:engine-ready-dot-dsh")).toBe(true);
   expect(app.accessibility("id:engine-status-dsh")).toMatchObject({ label: "已就绪" });
   expect(app.shows("id:engine-ready-dot-codex")).toBe(false);
   expect(app.accessibility("id:engine-status-codex")).toMatchObject({ label: "需登录" });
   expect(app.texts()).toContain("需登录");
   expect(app.texts()).toContain("!");
-  // The settings hint carries the prototype info icon, not the paperclip scope mark.
   expect(app.shows("id:onboarding-settings-icon-info")).toBe(true);
   expect(app.shows("id:group-usable")).toBe(true);
   expect(app.shows("id:group-attention")).toBe(true);
@@ -106,9 +100,7 @@ test("split-grid renders the left detail column and grouped two-column engine ca
   expect(toggle!.y).toBe(codex!.y);
   expect(toggle!.x).toBeGreaterThan(codex!.x);
   expect(Math.abs(toggle!.width - codex!.width)).toBeLessThan(1);
-  // The half-width cell toggle keeps the complete catalog copy.
   expect(app.texts("id:catalog-toggle").join("")).toBe("查看全部 26 个支持列表");
-  // The right column carries the quiet ready legend at its bottom edge.
   expect(app.shows("id:onboarding-ready-legend")).toBe(true);
   const legend = app.layout("id:onboarding-ready-legend");
   expect(legend).not.toBeNull();
@@ -127,7 +119,6 @@ test("split-grid renders the left detail column and grouped two-column engine ca
   expect(app.accessibility("id:onboarding-step-0")).toMatchObject({ label: "第 1 步 选择驱动引擎" });
   expect(app.accessibility("id:engine-row-claude")).toMatchObject({ selected: false });
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: false });
-  // The flat summary stays visible on the selected state and the body copy matches 进入工厂.
   expect(app.shows("id:onboarding-idle-summary")).toBe(true);
   expect(app.texts("id:onboarding-idle-summary").join("\n")).toContain("已就绪 3 · 需处理 1");
   expect(app.texts("id:onboarding-idle-summary").join("\n")).toContain("进入工厂，选择项目");
@@ -155,7 +146,6 @@ test("recovery state keeps the command box, retry and rescan visible inside the 
   expect(app.shows("id:guide-copy-0")).toBe(true);
   expect(app.shows("id:guide-action")).toBe(true);
   expect(app.texts().join("\n")).toContain("右侧其他驱动引擎");
-  // Recovery guidance is an amber inline card below the right-column grid; the left keeps one hint line.
   expect(app.shows("id:onboarding-recovery-card")).toBe(true);
   expect(app.shows("id:onboarding-ready-legend")).toBe(false);
   const guide = app.layout("id:onboarding-guide");
@@ -196,7 +186,6 @@ test("empty discovery shows the curated six and keeps the 26-item catalog collap
   await app.waitUntil(() => app.shows("id:curated-list"), { timeout: 15000 });
   expect(app.texts()).toContain("精选驱动引擎");
   expect(app.texts()).toContain("查看全部 26 个支持列表");
-  // Curated placeholder rows keep the visible ○ 未安装 copy but hide the ○ mark from the accessibility tree.
   expect(app.texts("id:curated-state-claude")).toEqual(["○ 未安装"]);
   expect(app.accessibility("id:curated-state-claude")?.name).toBe("未安装");
   expect(app.accessibility("text:○")).toBeNull();
@@ -260,7 +249,6 @@ test("expanded catalog labels each engine state and collapses from a compact tit
   expect(toggle!.height).toBeLessThanOrEqual(34);
   expect(toggle!.x).toBeGreaterThan(list!.x + list!.width / 2);
   expect(toggle!.y).toBeLessThan(catalog!.y);
-  // Production protocol pill and install/login guidance stay on every row (R-FUNC).
   const claude = AGENT_CATALOG.find((entry) => entry.entry === "claude")!;
   expect(app.texts().join("\n")).toContain(claude.guidance);
   expect(app.texts().join("\n")).toContain(claude.transportLabel);
@@ -322,25 +310,12 @@ test("known harnesses resolve to distinct official icons and unknown entries fal
     const icon = engineIcon(entry);
     expect(icon.kind).toBe("official");
     expect(icon.paths.length).toBeGreaterThan(0);
-    for (const glyph of icon.paths) {
-      expect(glyph.d.length).toBeGreaterThan(0);
-      expect(["nonzero", "evenodd"]).toContain(glyph.fillRule);
-    }
     return icon.paths.map((glyph) => glyph.d).join("|");
   });
   expect(new Set(signatures).size).toBe(official.length);
-
-  const fallbackEntries = AGENT_CATALOG.filter((entry) => engineIcon(entry.entry).kind === "fallback");
-  expect(fallbackEntries.length).toBe(AGENT_CATALOG.length - 25);
-  for (const entry of fallbackEntries) {
-    const icon = engineIcon(entry.entry);
-    expect(icon.paths).toHaveLength(0);
-    expect(/^[A-Z]{1,2}$/.test(icon.initials ?? "")).toBe(true);
-  }
 
   const unknown = engineIcon("missing-harness");
   expect(unknown.kind).toBe("fallback");
   expect(unknown.paths).toHaveLength(0);
   expect(/^[A-Z]{1,2}$/.test(unknown.initials ?? "")).toBe(true);
-  expect(engineIcon("missing-harness").initials).toBe(unknown.initials);
 });

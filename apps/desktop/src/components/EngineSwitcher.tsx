@@ -80,7 +80,6 @@ const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
 const GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
 // Matches the card box so the odd trailing cell shares the two-column width exactly.
 const GRID_PLACEHOLDER = "min-h-[64px] min-w-0 rounded-(--radius-sm) border border-edge-strong px-2 py-2";
-// The selection card reuses the compact onboarding surface (800 x 560), centered in the console.
 const CARD_BOX = ONBOARDING_CONTENT;
 
 const BLOCKED_STATE: Readonly<Record<EngineChoiceState, boolean>> = {
@@ -607,7 +606,6 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
     </View>
   );
 
-  /** p1 Tab 5 Option A: a flat top-line environment summary above the settings hint. */
   const environmentSummary = () => {
     const ready = rows().filter((row) => row.state === "ready").length;
     const attention = blockedRows().length;

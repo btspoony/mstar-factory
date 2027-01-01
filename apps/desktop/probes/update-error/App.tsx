@@ -3,10 +3,6 @@ import { Window } from "nsh/desktop";
 import { ReadinessHull } from "../../src/components/ReadinessHull";
 import type { UpdaterState } from "../../src/updater";
 
-// Renders the console's update panel with the state an install failure
-// leaves when the native withdrawal is refused too: both refusals must be
-// visible, the install error as the main line and the withdrawal refusal
-// beside it, with the 重试撤回 recovery action.
 const state = signal<UpdaterState>({
   status: "error",
   lock: { appVersion: "0.1.0" },

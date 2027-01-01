@@ -1158,7 +1158,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     ]);
   };
 
-  // Rebuild default ports when hub or dataDir changes and load template snapshot from active ports.
   effect(() => {
     const hub = props.hub;
     const dataDir = props.dataDir ?? null;
@@ -1200,7 +1199,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     };
   });
 
-  // Subscribe to SingleProcessHub snapshots and real bus events.
   effect(() => {
     const hub = props.hub;
     untracked(() => {
@@ -1444,7 +1442,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     };
   });
 
-  // Route the legacy settings flag to the single in-shell settings view.
   effect(() => {
     if (props.settingsOpen()) activeView.set("settings");
   });
@@ -1467,7 +1464,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     });
   });
 
-  // Keep the hub chief dispatch target aligned with the factory selected in the console.
   effect(() => {
     const hub = props.hub;
     const factoryId = selected()?.factoryId ?? null;
@@ -1478,7 +1474,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     };
   });
 
-  // React to 64x64 Pet overlay clicks: expand Hub Assistant and highlight first pending L2 card.
   effect(() => {
     const seq = props.petJumpSeq?.() ?? 0;
     if (seq === 0 || seq === lastPetJumpSeq) return;
@@ -4701,7 +4696,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             </View>
           </View>
 
-          {/* Inline Create Factory Form */}
           {creating() ? (
             <View class="flex-row flex-wrap items-center gap-2 border-b border-edge bg-surface-raised px-3 py-2">
               <Input
@@ -4746,7 +4740,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             </View>
           ) : null}
 
-          {/* Global Alarm Banner */}
           {globalAlarms().map((alarm) => (
             <View
               testID="global-alarm"

@@ -51,7 +51,6 @@ const SCENARIOS: readonly { readonly id: ProbeScenario; readonly label: string }
   { id: "command", label: "探针命令指引" },
 ];
 
-// Probe-only synthetic journey: exercises the copy control without any production guide command.
 const PROBE_GUIDE = "probe-guide";
 const probeGuideView: FactoryJourneyViewModel = {
   scene: "no-runtimes",
@@ -208,7 +207,6 @@ const engines = createEngineFlow({
   engines: [
     createAgentsHubEngine({
       client: fixture.client,
-      // Deterministic failed-save stay-on-page scenario for visual capture and retry tests.
       onSetupComplete: () => {
         if (failNextWrite) {
           failNextWrite = false;
@@ -244,8 +242,6 @@ effect(() => {
   return unsubscribe;
 });
 
-/** Probe-only scenario change: select the fixture answer, reset the journey to stopped,
- *  and let the product's own 重新扫描 action start the next bounded check. */
 function chooseScenario(next: ProbeScenario) {
   scenario.set(next);
   if (next === "command") {
@@ -269,7 +265,6 @@ mount(() => (
     ref={(node) => {
       consoleWindow = node;
     }}
-    // The probe answers close with the product's own decision: quit before the Hub, hide after.
     onClosePress={() => {
       if (closeDisposition(journey().finished) === "quit") Application.quit();
       else consoleWindow?.hide();

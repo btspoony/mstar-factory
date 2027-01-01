@@ -767,7 +767,6 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
       accessibilityLabel="总助理常驻流"
       class="h-full min-h-0 flex-1 flex-col border-l border-edge bg-surface"
     >
-      {/* Single-layer sidehead: persona, pending badge, quiet guard and context on one row */}
       <View class="border-b border-edge bg-surface-raised">
         {renaming() ? (
           <View class="gap-1 px-3 py-2">
@@ -904,7 +903,6 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
         ) : null}
       </View>
 
-      {/* Optional host-provided hint row; omitted when there is no hint */}
       {props.hint !== undefined ? (
         <View
           testID="hub-light-hints"
@@ -920,7 +918,6 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
         </View>
       ) : null}
 
-      {/* Single interleaved timeline */}
       <Scroll testID="hub-assistant-stream" class="flex-1" contentClass="gap-3 p-3">
         {timelineItems().length === 0 ? (
           <View testID="hub-welcome-guide" class="gap-1.5 rounded-(--radius-md) bg-surface-raised p-3">
@@ -957,7 +954,6 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
         })}
       </Scroll>
 
-      {/* Composer */}
       <View class="relative gap-2 border-t border-edge bg-surface-raised px-3 py-2.5">
         {renderRouteNotice()}
         {renderDispatchReceipt()}

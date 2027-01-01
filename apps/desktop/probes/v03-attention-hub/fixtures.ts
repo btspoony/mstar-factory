@@ -864,7 +864,6 @@ export function createProbeStore() {
       openInspector("orche-2", "brief");
       return;
     }
-    // s5: narrow 720x560 fallback
     viewport.set("narrow");
     activeView.set("canvas");
     hubOpen.set(false);

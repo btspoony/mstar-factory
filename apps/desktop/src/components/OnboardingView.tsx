@@ -41,7 +41,6 @@ import {
   type GuideCopyResult,
 } from "../guide-copy";
 
-/** Onboarding surface classes built from the shared Obsidian Carbon tokens. */
 const ONBOARDING_PANEL = "bg-chrome-bg";
 const ONBOARDING_LIST = "bg-surface";
 const ONBOARDING_FOCUS = "focus-visible:ring-2 focus-visible:ring-focus";
@@ -172,7 +171,6 @@ export function EngineBadgeMark(props: {
   );
 }
 
-/** Splits a list into rows of two so cards share an even two-column grid. */
 function pairRows<T>(items: readonly T[]): T[][] {
   const rows: T[][] = [];
   for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
@@ -589,7 +587,6 @@ export function OnboardingView(props: OnboardingViewProps) {
     );
   };
 
-  /** p1 Tab 5 Option A: a flat top-line environment summary pinned above the settings hint. */
   const environmentSummary = () => {
     const ready = current().choices.filter((choice) => choice.state === "ready").length;
     const attention = blockedChoices().length;

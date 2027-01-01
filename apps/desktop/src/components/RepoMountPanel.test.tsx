@@ -253,15 +253,12 @@ test("new-project failure and missing launch capability report honestly without 
   await app.scroll("id:repo-mount-scroll", 300);
   await app.press("id:repo-launch-orche-factory-1");
   await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
-  // 0-repo draft renders honest blocking copy and disables confirm instead of claiming project-level launch.
   expect(app.texts("id:repo-launch-empty-factory-1").join("")).toBe(ZERO_REPO_LAUNCH_COPY);
   expect(app.texts("id:repo-launch-draft-factory-1").join("\n")).not.toContain("未挂载目录，将按项目级工头发起");
   expect(app.enabled("id:repo-launch-confirm-factory-1")).toBe(false);
-  // Opening the draft never fires launch by itself and reports no fake launch failure/success yet.
   expect(app.texts("id:repo-project-notice").join("")).not.toContain("一键新开工头暂不可用");
   expect(app.texts("id:repo-project-notice").join("")).not.toContain("已发起新开工头请求");
 
-  // Once a repository is mounted for the project, confirm becomes enabled and reports missing capability honestly.
   await app.scroll("id:repo-mount-scroll", -400);
   await fillAndAttach(app, "/tmp/alpha");
   await app.waitUntil(() => app.shows("id:repo-row-repo_alpha"), { timeout: 10000 });
@@ -379,7 +376,6 @@ test("+ 新开工头 opens editable task and target directory draft and requires
   await app.scroll("id:repo-mount-scroll", 300);
   await app.press("id:repo-launch-orche-factory-1");
   await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
-  // Default target directory is explicit and switchable; nothing launched on one click.
   expect(app.accessibility("id:repo-launch-dir-factory-1-repo_alpha")).toMatchObject({ selected: true });
   expect(app.accessibility("id:repo-launch-dir-factory-1-repo_beta")).toMatchObject({ selected: false });
   expect(app.texts("id:repo-project-notice").join("")).not.toContain("已发起新开工头请求");
@@ -388,7 +384,6 @@ test("+ 新开工头 opens editable task and target directory draft and requires
   expect(app.accessibility("id:repo-launch-dir-factory-1-repo_beta")).toMatchObject({ selected: true });
   expect(app.accessibility("id:repo-launch-dir-factory-1-repo_alpha")).toMatchObject({ selected: false });
 
-  // Owner can edit task text; empty task disables confirm until filled.
   await app.clear("id:repo-launch-task-factory-1");
   expect(app.enabled("id:repo-launch-confirm-factory-1")).toBe(false);
   await app.paste("id:repo-launch-task-factory-1", { text: "联调 beta 分支验收" });

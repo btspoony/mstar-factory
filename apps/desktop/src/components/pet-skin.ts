@@ -81,7 +81,6 @@ export const DEFAULT_PET_SKIN_RENDERER: PetSkinRenderer = {
       return;
     }
 
-    // Clear the worker's screen face on its own ink fill before painting cue features.
     rect(-10, 13, 27, 13, BASE_INK);
     rect(-8, 12, 23, 15, BASE_INK);
 

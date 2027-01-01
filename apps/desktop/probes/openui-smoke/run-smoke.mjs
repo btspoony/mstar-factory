@@ -25,8 +25,8 @@ const outDir = join(desktopDir, ".nsh", "out");
 
 const BASE_NSHC_UNPACKED = 375_417;
 const BASE_NSHC_GZIP9 = 147_878;
-const MAX_DELTA_UNPACKED = 500 * 1024; // 512,000 B
-const MAX_DELTA_GZIP9 = 150 * 1024; // 153,600 B
+const MAX_DELTA_UNPACKED = 500 * 1024;
+const MAX_DELTA_GZIP9 = 150 * 1024;
 
 // Allow Node 24 native strip-types to import extensionless `.ts` modules under src/openui/.
 registerHooks({

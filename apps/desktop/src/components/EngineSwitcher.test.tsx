@@ -4,7 +4,6 @@ import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./EngineSwitcher.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 1360, height: 860 } as const;
-// Confirms the copied text is the shared recovery command; any other text reports failure.
 const CLIPBOARD = {
   nsh: { "Clipboard.writeText": (text: string) => Promise.resolve(text === "codex login" ? "written" : "failed") },
 } as const;
@@ -55,13 +54,11 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪", { timeout: 10000 });
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-dsh")?.label === "DeepSeek Harness：已就绪", { timeout: 10000 });
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：需登录", { timeout: 10000 });
-  // Opening the switcher never preselects the current or first engine.
   expect(app.accessibility("id:engine-switcher-row-claude")).toMatchObject({ selected: false });
   expect(app.accessibility("id:engine-switcher-row-codex")).toMatchObject({ selected: false });
   expect(app.enabled("id:engine-switcher-apply")).toBe(false);
   expect(app.shows("id:engine-switcher-detail")).toBe(false);
   expect(app.texts()).toContain("选择已就绪的驱动引擎，确认后生效。");
-  // Decorative marks stay out of the accessibility tree; the title and back label stay readable.
   expect(app.shows("id:engine-switcher-idle-mark")).toBe(true);
   expect(app.accessibility("text:✦")).toBeNull();
   expect(app.accessibility("id:engine-switcher-idle-title")?.name).toBe("选择新的驱动引擎");
@@ -69,21 +66,18 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.texts("id:engine-switcher-back").join("")).toContain("‹");
   expect(app.texts("id:engine-switcher-back").join("")).toContain("返回");
   expect(app.accessibility("id:engine-switcher-back")?.label).toBe("返回设置");
-  // Idle left pane keeps the prototype title above the guiding hint.
   expect(app.texts("id:engine-switcher-idle-title")).toEqual(["选择新的驱动引擎"]);
   const idleTitle = app.layout("id:engine-switcher-idle-title");
   const idleHint = app.layout("id:engine-switcher-idle-hint");
   expect(idleTitle).not.toBeNull();
   expect(idleHint).not.toBeNull();
   expect(idleTitle!.y + idleTitle!.height <= idleHint!.y + 1).toBe(true);
-  // A single 当前使用 indicator: only the current card's badge, never the footer.
   expect(app.texts().some((text) => text.includes("正在使用"))).toBe(false);
   expect(app.texts().filter((text) => text === "当前使用")).toHaveLength(1);
   expect(app.texts().some((text) => text.includes("当前使用 Claude Code"))).toBe(false);
   expect(app.shows("id:engine-switcher-current-claude")).toBe(true);
   expect(app.shows("id:engine-switcher-current-codex")).toBe(false);
   expect(app.texts("id:engine-switcher-current-claude")).toEqual(["当前使用"]);
-  // D-01: the badge lives in the metadata row, leaving the title on its own full-width line.
   const claudeName = app.layout("id:engine-switcher-name-claude");
   const claudeBadge = app.layout("id:engine-switcher-current-claude");
   const claudeProtocol = app.layout("id:engine-switcher-protocol-claude");
@@ -95,7 +89,6 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   const protocolMid = claudeProtocol!.y + claudeProtocol!.height / 2;
   const badgeMid = claudeBadge!.y + claudeBadge!.height / 2;
   expect(Math.abs(protocolMid - badgeMid)).toBeLessThan(1);
-  // D-04: ready cards weaken to a green dot; blocked cards keep glyph and text.
   expect(app.shows("id:engine-switcher-ready-dot-claude")).toBe(true);
   expect(app.texts("id:engine-switcher-state-claude").join("")).toBe("");
   expect(app.accessibility("id:engine-switcher-state-claude")?.label).toBe("已就绪");
@@ -107,7 +100,6 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.accessibility("id:engine-mark-claude")).toBeNull();
   expect(app.accessibility("id:engine-switcher-hint-icon")).toBeNull();
   expect(app.texts("id:engine-switcher-state-codex")).toEqual(["!需登录"]);
-  // D-02: the first blocked engine renders an amber recovery card in the right column.
   expect(app.shows("id:engine-switcher-recovery-codex")).toBe(true);
   expect(app.shows("id:engine-switcher-ready-legend")).toBe(false);
   const recovery = app.layout("id:engine-switcher-recovery-codex");
@@ -118,7 +110,6 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(recovery!.x).toBeGreaterThanOrEqual(listColumn!.x);
   const recoveryStyle = app.viewStyle("id:engine-switcher-recovery-codex");
   expect((recoveryStyle?.borderWidths ?? []).slice(0, 4).every((width) => width > 0)).toBe(true);
-  // D-05: flat left summary replaces the duplicated footer 当前使用 line.
   expect(app.shows("id:engine-switcher-summary")).toBe(true);
   expect(app.texts("id:engine-switcher-summary").join("\n")).toContain("本机环境");
   expect(app.texts("id:engine-switcher-summary-counts").join("\n")).toContain("已就绪 2 · 需处理 2");
@@ -138,7 +129,6 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.texts()).toContain("更换驱动引擎");
   expect(app.texts()).toContain("原生 SDK");
   expect(app.shows("id:engine-mark-claude")).toBe(true);
-  // The split grid sits in an 800x560 card centered in the 1360x860 window.
   const overlay = app.layout("id:engine-switcher");
   const card = app.layout("id:engine-switcher-card");
   expect(overlay).toMatchObject({ x: 0, y: 0, width: 1360, height: 860 });
@@ -154,7 +144,6 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(list?.width).toBe(408);
   const scene = app.layout("id:factory-scene");
   expect(scene).toMatchObject({ width: 360, height: 142 });
-  // ‹ 返回 sits left-aligned above the scene.
   const back = app.layout("id:engine-switcher-back");
   expect(back).not.toBeNull();
   expect(scene).not.toBeNull();
@@ -176,7 +165,6 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(kimi!.x).toBeGreaterThan(codex!.x);
   expect(Math.abs(kimi!.width - codex!.width)).toBeLessThan(1);
   expect(app.shows("id:engine-switcher-catalog-toggle")).toBe(true);
-  // D3: even groups keep the catalog toggle below them at full width.
   const toggle = app.layout("id:engine-switcher-catalog-toggle");
   expect(toggle).not.toBeNull();
   expect(toggle!.y).toBeGreaterThan(kimi!.y);
@@ -223,7 +211,6 @@ test("clicking a ready row selects it and never resets it to pending or re-probe
   expect(app.shows("id:engine-switcher-ready-dot-claude")).toBe(true);
   expect(app.accessibility("id:engine-switcher-state-claude")?.label).toBe("已就绪");
   expect(app.texts("id:engine-switcher-detail").join("\n")).not.toContain("✓");
-  // Ready detail keeps the green dot on the protocol metadata row, never alone below the title.
   expect(app.shows("id:engine-switcher-detail-ready-dot-claude")).toBe(true);
   expect(app.accessibility("id:engine-switcher-detail-ready-dot-claude")).toBeNull();
   expect(app.accessibility("id:engine-switcher-detail-state-claude")?.label).toBe("已就绪");
@@ -246,7 +233,6 @@ test("a blocked engine shows the shared Chinese recovery copy and command, copie
   await app.press("id:engine-switcher-row-codex");
   await app.waitUntil(() => app.shows("id:engine-switcher-recovery-codex"), { timeout: 10000 });
   expect(app.accessibility("text:!")).toBeNull();
-  // D-03: same command and concise Chinese step as OnboardingView, never raw catalog English.
   const shared = recoveryCopy("codex", "auth_unavailable");
   expect(shared).not.toBeNull();
   expect(shared!.command).toBe("codex login");
@@ -256,7 +242,6 @@ test("a blocked engine shows the shared Chinese recovery copy and command, copie
   expect(shared!.step).not.toContain("Run `");
   expect(app.texts("id:engine-switcher-recovery-hint-codex").join("")).toBe(shared!.step);
   expect(app.texts("id:engine-switcher-recovery-command-codex")).toEqual(["codex login"]);
-  // The left column keeps only the concise hint; the amber card sits in the right column below the grid.
   expect(app.texts("id:engine-switcher-detail").join("\n")).toContain("在终端运行命令，登录后重新检查。");
   expect(app.texts("id:engine-switcher-detail").join("\n")).not.toContain("codex login");
   expect(app.shows("id:engine-switcher-ready-legend")).toBe(false);
@@ -270,7 +255,6 @@ test("a blocked engine shows the shared Chinese recovery copy and command, copie
   expect(app.accessibility("id:engine-switcher-row-codex")).toMatchObject({ selected: true });
   expectCleanCopy(app.texts());
 
-  // An untrusted discovery row has no runtime and no command; recheck rescans the machine.
   await app.waitUntil(() => stateText(app.texts()).includes("discovers:1"), { timeout: 10000 });
   await app.press("id:engine-switcher-row-kimi");
   await app.waitUntil(() => app.shows("id:engine-switcher-recheck-kimi"), { timeout: 10000 });
@@ -346,7 +330,6 @@ test("an all-ready catalog shows the quiet legend and hides it when the catalog 
   );
   expect(app.shows("id:engine-switcher-recovery-codex")).toBe(false);
   expect(app.shows("id:engine-switcher-ready-legend")).toBe(true);
-  // The odd two-column group puts the catalog toggle in cell mode with the full copy.
   expect(app.texts("id:engine-switcher-catalog-toggle").join("")).toBe("查看全部 26 个支持列表");
   const legend = app.layout("id:engine-switcher-ready-legend");
   const list = app.layout("id:engine-switcher-list");
