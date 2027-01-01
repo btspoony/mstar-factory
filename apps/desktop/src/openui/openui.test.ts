@@ -220,7 +220,6 @@ test("streaming 20/40/60/80/100% chunks and malformed trailing line never throw"
     expect(lastOutcome.liveRefs.length).toBe(3);
   }
 
-  // Malformed trailing line must not throw and must yield board or fallback cleanly.
   const broken = `${full}\nthis is %%% invalid trailing garbage {{{`;
   const brokenRes = parseOpenUIReply({ text: broken, source: "assistant", streaming: true });
   expect(brokenRes.kind === "board" || brokenRes.kind === "fallback").toBe(true);
@@ -250,7 +249,6 @@ test("component cap (48) and depth cap (6) are strictly enforced", () => {
     expect(wideRes.warnings.some((w) => w.code === "COMPONENT_CAP_EXCEEDED")).toBe(true);
   }
 
-  // Nest SplitGrid deeper than MAX_BOARD_DEPTH = 6.
   let nested = `Callout("leaf", "info")`;
   for (let i = 0; i < 8; i++) {
     nested = `SplitGrid([${nested}])`;
@@ -303,7 +301,6 @@ test("Live-Ref whitelist resolves 5 allowed queries at 0 Token and denies unknow
     }
   }
 
-  // Zero-token live refresh reflects updated snapshot immediately.
   const updatedSource = sampleLiveSource({
     clusters: [{ ...source.clusters[0], pendingL2Count: 0, status: "running", statusText: "运行中" }],
     pendingL2Cards: [],
@@ -318,7 +315,6 @@ test("Live-Ref whitelist resolves 5 allowed queries at 0 Token and denies unknow
     }
   }
 
-  // Extract Live-Ref queries from parsed board.
   const refs = extractLiveRefQueries({
     type: "element",
     typeName: "CanvasBoard",
@@ -492,7 +488,6 @@ test("SEC-02: ActionBar decide_l2 rejects case-insensitive option keys and deep 
     if (!res.ok) expect(res.code).toBe(code);
   }
 
-  // Parameterless ActionBar decide_l2 stays navigationOnly: true.
   const navOnly = validateOpenUIAction(
     { label: "前往拍板", action: "decide_l2", params: { cardId: "l2-1" } },
     "ActionBar",

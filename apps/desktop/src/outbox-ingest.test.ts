@@ -194,7 +194,6 @@ test("ingestor enforces crash-safety ack invariant, quarantines malformed JSON, 
   expect(quarantined).toEqual(["bad.json"]);
   expect(ingested[0]?.deliverableRef).toBe("org/repo#7");
 
-  // Re-delivering good.json deduplicates cleanly and acks without re-ingesting.
   files = [files[0]!];
   const summary2 = await ingestor.scanOnce();
   expect(summary2).toEqual({ scanned: 1, ingested: 0, duplicates: 1, quarantined: 0, failed: 0, acked: 1 });
@@ -217,13 +216,11 @@ test("leaves files unacked on disk when flush fails before DB commit and retries
   const exec = scanExec(() => files, ackedBatches);
   const ingestor = ingestorOn(exec, gate);
 
-  // First scan: flush throws -> ZERO acks, file stays on disk, dedupeKey NOT poisoned.
   const first = await ingestor.scanOnce();
   expect(first).toEqual({ scanned: 1, ingested: 0, duplicates: 0, quarantined: 0, failed: 1, acked: 0 });
   expect(ackedBatches).toEqual([]);
   expect(getFlushCount()).toBe(1);
 
-  // Second scan: flush succeeds -> now acked once.
   failFlush = false;
   const second = await ingestor.scanOnce();
   expect(second).toEqual({ scanned: 1, ingested: 1, duplicates: 0, quarantined: 0, failed: 0, acked: 1 });
@@ -258,14 +255,12 @@ test("deduplicates same-scan duplicate outbox envelopes after flush confirmation
   const exec = scanExec(() => files, ackedBatches);
   const ingestor = ingestorOn(exec, gate);
 
-  // Flush failure leaves BOTH files unacked.
   const first = await ingestor.scanOnce();
   expect(first).toEqual({ scanned: 2, ingested: 0, duplicates: 0, quarantined: 0, failed: 2, acked: 0 });
   expect(ackedBatches).toEqual([]);
   expect(ingested).toHaveLength(1);
   expect(ingested[0]?.summary).toBe("First");
 
-  // Retry succeeds: first is ingested, second is counted as duplicate, both acked.
   failFlush = false;
   const second = await ingestor.scanOnce();
   expect(second).toEqual({ scanned: 2, ingested: 1, duplicates: 1, quarantined: 0, failed: 0, acked: 2 });

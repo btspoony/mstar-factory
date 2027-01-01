@@ -24,7 +24,6 @@ test("the probe's setup close follows the same quit decision as the app", async 
 
 test("after completion closing hides the Hub, and reopen restores it warmly", async () => {
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
-  // Drive the real journey through its own actions to a completed Hub.
   await app.waitUntil(() => app.texts().includes("未找到可用的驱动引擎"), { timeout: 15000 });
   await app.press("id:probe-single-ready");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
@@ -587,11 +586,9 @@ test("PetCue snapshot and scene events drive PetDock cue and cleanup unsubscribe
   expect(app.shows("id:pet-working-badge")).toBe(true);
   expect(app.shows("id:pet-badge")).toBe(false);
 
-  // First scene event changes working -> deliverable_ready, hiding the working badge.
   await clock.runFor(400);
   expect(app.shows("id:pet-working-badge")).toBe(false);
 
-  // Second scene event changes deliverable_ready -> working again.
   await clock.runFor(250);
   expect(app.shows("id:pet-working-badge")).toBe(true);
 

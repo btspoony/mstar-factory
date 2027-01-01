@@ -267,7 +267,6 @@ test("watchPetActivity sums openAlarms + outboxL2 + mstarView and refreshes imme
     activeWorkers: 0,
   });
 
-  // Clearing alarms and decisions drops the badge back to idle on scene event.
   alarms = [];
   pending = { outboxL2: 0, mstarView: 0 };
   for (const listener of sceneListeners) listener({ kind: "harness_refreshed" });
@@ -278,7 +277,6 @@ test("watchPetActivity sums openAlarms + outboxL2 + mstarView and refreshes imme
     activeWorkers: 0,
   });
 
-  // A new mstar_view decision raises the badge immediately via scene event.
   pending = { outboxL2: 0, mstarView: 2 };
   for (const listener of sceneListeners) listener({ kind: "harness_refreshed" });
   expect(published[published.length - 1]).toEqual({
@@ -288,7 +286,6 @@ test("watchPetActivity sums openAlarms + outboxL2 + mstarView and refreshes imme
     activeWorkers: 0,
   });
 
-  // Unsubscribe cleans up scene listeners so later events do not publish.
   stop();
   expect(sceneListeners.size).toBe(0);
   working = true;

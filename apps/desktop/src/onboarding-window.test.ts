@@ -113,7 +113,6 @@ function adapter(motionReduced = false, showRetryDelayMs = 16) {
   };
 }
 
-// --- fitRequest ------------------------------------------------------------------------
 
 test("centers onboarding at 800x560 and the console at 1360x860 in the work area", () => {
   const frame = fakeWindow({ width: 1360, height: 860 });
@@ -193,13 +192,11 @@ test("a display below the least content keeps 720x560 and stays at the area's to
   });
 });
 
-// --- the window adapter ----------------------------------------------------------------
 
 test("opens centered at the compact onboarding frame without motion", () => {
   const fake = fakeWindow({ width: 1360, height: 860 });
   const { window } = adapter();
   window.attach(fake.ref);
-  // The host opens at the console default until saved preferences decide the phase.
   expect(fake.calls).toHaveLength(0);
   window.setPhase("onboarding", false);
   expect(fake.calls).toEqual([
@@ -271,7 +268,6 @@ test("a window shown without an opening bounds report still takes the phase fram
   expect(fake.calls).toHaveLength(0);
 
   fake.show();
-  // The adapter polls with a real platform timer when no opening report arrives.
   const deadline = Date.now() + 1000;
   while (fake.calls.length === 0 && Date.now() < deadline) {
     await new Promise<void>((resolve) => setTimeout(resolve, 1));
@@ -300,7 +296,6 @@ test("superseded target receipts keep auto-fit through the expansion", () => {
   window.setPhase("onboarding", false);
   window.setPhase("console", true);
 
-  // The compact onboarding receipt arrives first, then the console frame.
   fake.resize({ width: 800, height: 588 }, { x: 320, y: 156 });
   fake.emit("boundsChange", { bounds: fake.state.bounds });
   expect(window.policy()).toBe("auto");
@@ -384,7 +379,6 @@ test("dispose stops listening to the window", () => {
   expect(window.policy()).toBe("auto");
 });
 
-// --- app activation --------------------------------------------------------------------
 
 test("delivers one leave across inactive and background and a return only on active", () => {
   let state: AppLifecycle = "active";

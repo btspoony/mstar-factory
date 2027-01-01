@@ -5,11 +5,7 @@ import {
   readHcLabelSyncEnabled,
   type DefaultV3PortsOptions,
   type MindcoreNodeSnapshot,
-  type SceneHubV08Extensions,
-  type UpsertActorIdentityInput,
-  type AdoptExternalActorInput,
 } from "./console-state-ports";
-import type { FactoryId } from "../../../packages/node/src/domain/ids.ts";
 
 const hubOf = (hub: unknown): DefaultV3PortsOptions["hub"] => hub as DefaultV3PortsOptions["hub"];
 
@@ -346,7 +342,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
 
-  // 1) Explicit valid deeplinkPath wins directly.
   await ports.mstarView.open({
     factoryId: "f-iso",
     nodeId: "n1",
@@ -358,7 +353,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
     repoHandle: "repo_iso",
   });
 
-  // 2a) Invalid explicit deeplinkPath is rejected; hub.resolveMstarDeeplink supplies path/file/repoHandle.
   resolverResult = {
     deeplinkPath: "/p/iterations/001/direction",
     file: "direction.md",
@@ -375,7 +369,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
     repoHandle: "repo_from_resolver",
   });
 
-  // 2b) Resolver miss refreshes empty isolated snapshot once and matches review.bundles.
   resolverResult = null;
   await ports.mstarView.open({ factoryId: "f-iso", nodeId: "n1" });
   expect(refreshCalls).toBe(1);
@@ -384,7 +377,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
     file: "summary.md",
   });
 
-  // 3) Empty snapshot derives /p/<root>/<relPath> from exact bundleId.
   snapshot = { review: { bundles: [] } };
   await ports.mstarView.open({
     factoryId: "f-iso",
@@ -393,7 +385,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
   });
   expect(isolatedCalls.at(-1)).toEqual({ deeplinkPath: "/p/evidence/check/pass" });
 
-  // 4) Unmatched bundleId & unsafe deeplinkPath safely fall back to "/".
   await ports.mstarView.open({
     factoryId: "f-iso",
     nodeId: "n1",
@@ -402,7 +393,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
   });
   expect(isolatedCalls.at(-1)).toEqual({ deeplinkPath: "/" });
 
-  // Shared bridge was never used for isolated factory.
   expect(sharedCalls).toHaveLength(0);
   expect(bridgeLookups[0]).toEqual({ factoryId: "f-iso", repoHandle: "repo_iso" });
   expect(bridgeLookups[1]).toEqual({ factoryId: "f-iso", repoHandle: "repo_from_resolver" });
@@ -435,7 +425,6 @@ test("mstarView.recordDecision omits option for lock actions, forwards supersede
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
 
-  // kind: "lock" omits option and forwards supersedes.
   const lockRes = await ports.mstarView.recordDecision({
     factoryId: "f-iso",
     nodeId: "n1",
@@ -462,7 +451,6 @@ test("mstarView.recordDecision omits option for lock actions, forwards supersede
     source: "owner_click",
   });
 
-  // request-revision also omits option even without kind: "lock".
   await ports.mstarView.recordDecision({
     factoryId: "f-iso",
     nodeId: "n1",
@@ -477,7 +465,6 @@ test("mstarView.recordDecision omits option for lock actions, forwards supersede
   expect("option" in isolatedCalls[1]!).toBe(false);
   expect("supersedes" in isolatedCalls[1]!).toBe(false);
 
-  // Regular decision preserves option.
   await ports.mstarView.recordDecision({
     factoryId: "f-iso",
     nodeId: "n1",
@@ -712,77 +699,4 @@ test("readHcLabelSyncEnabled defaults on and honors present, false and throwing 
       },
     }),
   ).toBe(true);
-});
-
-test("v0.8 optional hub extensions and factoryId identity inputs work via structural typeof guards", async () => {
-  const seenInputs: string[] = [];
-  const hub: SceneHubV08Extensions = {
-    async acknowledgeDecision(input) {
-      seenInputs.push(`${input.decisionId}:${input.source}:${input.optionId}`);
-      return {
-        ok: true,
-        acknowledged: true,
-        deliveredToOrche: input.source !== "mstar_view",
-        ...(input.source === "mstar_view" ? { deliveryCode: "NO_ORCHE" } : {}),
-        message: "已记录拍板",
-      };
-    },
-    async readActorTail(input) {
-      return { ok: true, value: { address: input.address, text: `tail:${input.lines ?? 20}` } };
-    },
-    async launchFactoryOrche(input) {
-      seenInputs.push(`launch:${input.factoryId}:${input.task}`);
-      return { dispatched: true };
-    },
-    async refreshProjectHarnessState(factoryId) {
-      seenInputs.push(`refresh:${factoryId ?? "all"}`);
-    },
-  };
-
-  const emptyHub: SceneHubV08Extensions = {};
-  expect(typeof emptyHub.acknowledgeDecision === "function").toBe(false);
-  expect(typeof emptyHub.readActorTail === "function").toBe(false);
-
-  if (typeof hub.acknowledgeDecision === "function") {
-    const res = await hub.acknowledgeDecision({
-      decisionId: "d-1",
-      optionId: "approve",
-      source: "outbox",
-      targetActorId: "actor-1",
-    });
-    expect(res).toEqual({
-      ok: true,
-      acknowledged: true,
-      deliveredToOrche: true,
-      message: "已记录拍板",
-    });
-  }
-  if (typeof hub.readActorTail === "function") {
-    const tail = await hub.readActorTail({ address: "hc:session/1", lines: 30 });
-    expect(tail).toEqual({ ok: true, value: { address: "hc:session/1", text: "tail:30" } });
-  }
-  if (typeof hub.launchFactoryOrche === "function") {
-    await hub.launchFactoryOrche({ factoryId: "f-1" as FactoryId, task: "实现多仓归属", repoHandle: "repo-a" });
-  }
-  if (typeof hub.refreshProjectHarnessState === "function") {
-    await hub.refreshProjectHarnessState("f-1" as FactoryId);
-  }
-  expect(seenInputs).toEqual(["d-1:outbox:approve", "launch:f-1:实现多仓归属", "refresh:f-1"]);
-
-  const identityCalls: UpsertActorIdentityInput[] = [];
-  const adoptCalls: AdoptExternalActorInput[] = [];
-  const collabHub = {
-    async upsertActorIdentity(input: UpsertActorIdentityInput) {
-      identityCalls.push(input);
-      return { ok: true };
-    },
-    async adoptExternalActor(input: AdoptExternalActorInput) {
-      adoptCalls.push(input);
-      return { ok: true };
-    },
-  };
-  await collabHub.upsertActorIdentity({ actorId: "a-1", alias: "pm-a", factoryId: "f-1" });
-  await collabHub.adoptExternalActor({ address: "hc:ext/1", alias: "ext-a", factoryId: "f-1" });
-  expect(identityCalls[0]?.factoryId).toBe("f-1");
-  expect(adoptCalls[0]?.factoryId).toBe("f-1");
 });

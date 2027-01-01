@@ -75,10 +75,12 @@ import { OPENUI_SYSTEM_PREFIX } from "./openui/prompt";
 import { openStore } from "./store-nsh";
 import { MINDCORE_ENV_KEYS } from "./factory-exec";
 import type {
+  AllHcTerminals,
   AttachedRepo,
   CreateWorktreeRequest,
   FactoryExecPort,
   FactoryExecResult,
+  HcMachine,
   HcTerminalDetail,
   RehydrateReposValue,
   RunSessionRequest,
@@ -167,6 +169,36 @@ function dispatchText(cell: string, task: string): string {
 type FactoryExecOverrides = {
   [K in keyof FactoryExecPort]?: FactoryExecPort[K];
 };
+
+function liveTerminals(
+  terminals: readonly HcTerminal[],
+  machines: readonly HcMachine[] = [{ name: "local", state: "connected" }],
+): FactoryExecResult<AllHcTerminals> {
+  return {
+    ok: true,
+    value: { machines, terminals: [...terminals] },
+  };
+}
+
+function terminalDetail(
+  address: string,
+  overrides: Partial<HcTerminalDetail> = {},
+): FactoryExecResult<HcTerminalDetail> {
+  return {
+    ok: true,
+    value: {
+      address,
+      created_ms: null,
+      finished_ms: null,
+      status_ms: null,
+      foreground: null,
+      labels: {},
+      keep: true,
+      title: null,
+      ...overrides,
+    },
+  };
+}
 
 function fakeFactoryExec(overrides: FactoryExecOverrides = {}) {
   const calls: { readonly method: string; readonly args: readonly unknown[] }[] = [];
@@ -602,26 +634,10 @@ function singleOrcheTerminal(
   const address = options.address ?? "local/t1";
   const name = options.name ?? "orche-1";
   return {
-    listAllHcTerminals: async () => ({
-      ok: true,
-      value: {
-        machines: [{ name: "local", state: "connected" }],
-        terminals: [{ address, name, state: "live", status: "working" }],
-      },
-    }),
-    getHcTerminalDetail: async (addr) => ({
-      ok: true,
-      value: {
-        address: addr,
-        created_ms: 1,
-        finished_ms: null,
-        status_ms: null,
-        foreground: null,
-        labels: labels(),
-        keep: true,
-        title: name,
-      },
-    }),
+    listAllHcTerminals: async () =>
+      liveTerminals([{ address, name, state: "live", status: "working" }]),
+    getHcTerminalDetail: async (addr) =>
+      terminalDetail(addr, { created_ms: 1, labels: labels(), title: name }),
   };
 }
 
@@ -901,29 +917,17 @@ test("scene snapshot projects real actor wire telemetry with honest nulls and om
   ];
   let managedFactoryId: FactoryId = FACTORY;
   const fake = fakeFactoryExec({
-    listAllHcTerminals: async () => ({
-      ok: true,
-      value: {
-        machines: [{ name: "local", state: "connected" }],
-        terminals: [
-          { address: "local/t1", name: "orche-1", state: "live", status: "working" },
-          { address: "local/t2", name: "other", state: "live", status: "idle" },
-        ],
-      },
-    }),
-    getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-      ok: true,
-      value: {
-        address,
+    listAllHcTerminals: async () =>
+      liveTerminals([
+        { address: "local/t1", name: "orche-1", state: "live", status: "working" },
+        { address: "local/t2", name: "other", state: "live", status: "idle" },
+      ]),
+    getHcTerminalDetail: async (address) =>
+      terminalDetail(address, {
         created_ms: 1,
-        finished_ms: null,
-        status_ms: null,
-        foreground: null,
         labels: address === "local/t1" ? { factory_id: managedFactoryId, session_role: "orche" } : {},
-        keep: true,
         title: address === "local/t1" ? "orche-1" : "other",
-      },
-    }),
+      }),
   });
   const brain = fakeBrain({ frames, resumeToken: "resume-1", reply: "done" });
   const hub = await mountedHubOn(db, { brain: brain.port, factoryExec: fake.port });
@@ -3132,7 +3136,6 @@ function fakeMindcoreHandle(
     code: "UNAVAILABLE" as const,
     message: "unused",
   });
-  const okVoid = async () => ({ ok: true as const, value: undefined });
   return {
     mindId,
     principalId: options.principalId ?? "hub-chief",
@@ -3462,7 +3465,6 @@ test("0.6E soft watermark triggers non-blocking background compaction capped to 
   expect(saved.bytes).toBeLessThanOrEqual(HANDOFF_MAX_BYTES);
   expect(saved.headerText).toContain("HEADER-MARKER");
 
-  // Rotate to a fresh episode and confirm the compacted header is injected into its baseline.
   await hub.drain();
   await hub.resume();
   expect((await hub.sendMessage(FACTORY, "follow-up")).status).toBe("admitted");
@@ -3526,7 +3528,6 @@ test("dispose drains scheduler and compactor and closes hubMind and cached facto
   });
   expect(hub.hubMind()).toBe(hubMind);
   expect(hub.factoryMind(FACTORY)).toBe(factoryMind);
-  // Second lookup reuses cached handle.
   expect(hub.factoryMind(FACTORY)).toBe(factoryMind);
 
   const scheduled = hub.scheduler.schedule(FACTORY, async () => {
@@ -3775,7 +3776,6 @@ test("default attentionGate persists worker exit and L2 cards durably to hub_inb
   ];
   await hub.listWorkers({ factoryId: FACTORY });
 
-  // B4: listWorkers flushes worker.exited immediately into hub_inbox.
   const exitRowsImmediately = listInboxEvents(db, { factoryId: FACTORY });
   const exitRow = exitRowsImmediately.find((row) => row.eventType === "worker.exited");
   expect(exitRow).toBeDefined();
@@ -3871,7 +3871,6 @@ test("dispose flushes pending attentionGate events before closing db and listWor
       reclaimStatus: "reclaimed",
     });
 
-    // Queue an unflushed L1 event and verify dispose() persists it before closing db.
     hub.attentionGate.ingest({
       sessionKey: FACTORY,
       factoryId: FACTORY,
@@ -4088,7 +4087,6 @@ test("hub chief intent-only reply stores the natural fallback without Mindcore c
   expect(listed).toEqual(snapshot!.entries);
   expect(listed.map((entry) => entry.sequence)).toEqual([1, 2]);
   expect(captured).toEqual([]);
-  // Plain small talk never enters pending candidates; explicit "记住" does.
   expect((await hub.sendChiefMessage("今天天气不错")).status).toBe("admitted");
   const smallTalk = await chiefConversationWith(hub, 4);
   expect(smallTalk!.entries.map((entry) => entry.role)).toEqual([
@@ -6073,7 +6071,6 @@ test("default Mindcore wiring saves existing profiles and closes the client when
     },
   });
   await hub.whenReady();
-  // A saved profile is not rewritten on open; no `saveProfile` on an existing Mind.
   expect(existingCalls.map((call) => call.method)).toEqual(["listMinds", "openMind"]);
   expect(hub.hubMind()).not.toBeNull();
   await hub.dispose();
@@ -6349,28 +6346,14 @@ test("startup recovery restores live dispatch labels and reopens missing worktre
       now: 300,
     });
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "local/t1", name: "orche-1", state: "live", status: "working" }],
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([{ address: "local/t1", name: "orche-1", state: "live", status: "working" }]),
       getHcTerminalDetail: async (address) =>
         address === "local/t1"
-          ? {
-              ok: true,
-              value: {
-                address,
-                created_ms: 1,
-                finished_ms: null,
-                status_ms: null,
-                foreground: null,
-                labels: { factory_id: FACTORY, dispatch_id: "o1/c1/1", session_role: "orche" },
-                keep: true,
-                title: null,
-              },
-            }
+          ? terminalDetail(address, {
+              created_ms: 1,
+              labels: { factory_id: FACTORY, dispatch_id: "o1/c1/1", session_role: "orche" },
+            })
           : { ok: false, code: "WORKER_NOT_FOUND" },
       openWorktree: async (request) =>
         request.cellId === "c3"
@@ -6535,26 +6518,10 @@ test("herdrFocus marks taking over on focus success and subscribeSceneEvents uns
   const { db } = memoryDb();
   const nowMs = 50_000;
   const fake = fakeFactoryExec({
-    listAllHcTerminals: async () => ({
-      ok: true,
-      value: {
-        machines: [{ name: "local", state: "connected" }],
-        terminals: [{ address: "local/t1", name: "shell", state: "live", status: "idle" }],
-      },
-    }),
-    getHcTerminalDetail: async (address) => ({
-      ok: true,
-      value: {
-        address,
-        created_ms: 1_700_000_000_000,
-        finished_ms: null,
-        status_ms: null,
-        foreground: null,
-        labels: {},
-        keep: true,
-        title: null,
-      },
-    }),
+    listAllHcTerminals: async () =>
+      liveTerminals([{ address: "local/t1", name: "shell", state: "live", status: "idle" }]),
+    getHcTerminalDetail: async (address) =>
+      terminalDetail(address, { created_ms: 1_700_000_000_000 }),
     herdrFocus: async (address) => ({ ok: true, value: { focused: true, address } }),
   });
   const hub = hubOn(db, {
@@ -6603,26 +6570,9 @@ test("herdrFocus marks taking over on focus success and subscribeSceneEvents uns
 test("herdrFocus failure returns its closed code without marking taking over", async () => {
   const { db } = memoryDb();
   const fake = fakeFactoryExec({
-    listAllHcTerminals: async () => ({
-      ok: true,
-      value: {
-        machines: [],
-        terminals: [{ address: "local/t1", name: "shell", state: "live", status: "idle" }],
-      },
-    }),
-    getHcTerminalDetail: async (address) => ({
-      ok: true,
-      value: {
-        address,
-        created_ms: null,
-        finished_ms: null,
-        status_ms: null,
-        foreground: null,
-        labels: {},
-        keep: true,
-        title: null,
-      },
-    }),
+    listAllHcTerminals: async () =>
+      liveTerminals([{ address: "local/t1", name: "shell", state: "live", status: "idle" }], []),
+    getHcTerminalDetail: async (address) => terminalDetail(address),
     herdrFocus: async () => ({ ok: false, code: "HERDR_NOT_INSTALLED" }),
   });
   const hub = hubOn(db, { factoryExec: fake.port, hubMind: null, factoryMindFor: () => null });
@@ -6668,57 +6618,40 @@ test("getSceneSnapshot maps multi-machine hc terminals, managed vs external acto
   const nowMs = 1_700_000_000_000;
   let managedFactoryId = "";
   const fake = fakeFactoryExec({
-    listAllHcTerminals: async () => ({
-      ok: true,
-      value: {
-        machines: [
-          { name: "local", state: "connected" },
-          { name: "local-mini", state: "connected" },
-          { name: "gcp-vps", state: "offline" },
-        ],
-        terminals: [
+    listAllHcTerminals: async () =>
+      liveTerminals(
+        [
           { address: "local/t1", name: "orche-1", state: "live", status: "working" },
           { address: "local-mini/t4c", name: "my-shell", state: "live", status: "idle" },
           { address: "gcp-vps/t9", name: "batch", state: "finished", status: "done" },
         ],
-      },
-    }),
+        [
+          { name: "local", state: "connected" },
+          { name: "local-mini", state: "connected" },
+          { name: "gcp-vps", state: "offline" },
+        ],
+      ),
     getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => {
       if (address === "local/t1") {
-        return {
-          ok: true,
-          value: {
-            address,
-            created_ms: 1_700_000_000_000,
-            finished_ms: null,
-            status_ms: 1_700_000_001_000,
-            foreground: null,
-            labels: {
-              factory_id: managedFactoryId,
-              session_role: "orche",
-              "mstar.view": "1",
-              preview_url: "http://localhost:4100/preview",
-              branch: "factory/living/c1",
-            },
-            keep: true,
-            title: "orche-1",
+        return terminalDetail(address, {
+          created_ms: 1_700_000_000_000,
+          status_ms: 1_700_000_001_000,
+          labels: {
+            factory_id: managedFactoryId,
+            session_role: "orche",
+            "mstar.view": "1",
+            preview_url: "http://localhost:4100/preview",
+            branch: "factory/living/c1",
           },
-        };
+          title: "orche-1",
+        });
       }
       if (address === "local-mini/t4c") {
-        return {
-          ok: true,
-          value: {
-            address,
-            created_ms: 1_700_000_002_000,
-            finished_ms: null,
-            status_ms: null,
-            foreground: null,
-            labels: {},
-            keep: false,
-            title: "my-shell",
-          },
-        };
+        return terminalDetail(address, {
+          created_ms: 1_700_000_002_000,
+          keep: false,
+          title: "my-shell",
+        });
       }
       return { ok: false, code: "WORKER_NOT_FOUND" };
     },
@@ -6955,19 +6888,12 @@ test("herdrFocus takeover defers L2 events until handback wakes the resident (I-
     const brain = fakeBrain({ reply: "收到" });
     const gate = gateOn(shared, () => nowMs);
     const fake = fakeFactoryExec({
-      getHcTerminalDetail: async (address) => ({
-        ok: true,
-        value: {
-          address,
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, {
           created_ms: 1,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
           labels: { factory_id: factoryLabel, dispatch_id: "o1/c1/1", session_role: "orche" },
-          keep: true,
           title: "orche-1",
-        },
-      }),
+        }),
       herdrFocus: async (address) => ({ ok: true, value: { focused: true, address } }),
     });
     const hub = eventCoreHub(shared, {
@@ -7183,19 +7109,12 @@ test("global hcEvents managed-terminal L2 event resolves factoryId and wakes the
         };
       },
       stopHcEvents: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
-      getHcTerminalDetail: async (address) => ({
-        ok: true,
-        value: {
-          address,
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, {
           created_ms: 1,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
           labels: { factory_id: FACTORY, session_role: "orche" },
-          keep: true,
           title: "orche-1",
-        },
-      }),
+        }),
     });
     const hub = eventCoreHub(shared, {
       brain: brain.port,
@@ -7292,26 +7211,14 @@ test("startup recovery reopens worktrees for live-matched persisted dispatches a
     });
     let workers: WorkerSnapshot[] = [];
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "local/t1", name: "orche-9", state: "live", status: "working" }],
-        },
-      }),
-      getHcTerminalDetail: async (address) => ({
-        ok: true,
-        value: {
-          address,
+      listAllHcTerminals: async () =>
+        liveTerminals([{ address: "local/t1", name: "orche-9", state: "live", status: "working" }]),
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, {
           created_ms: 1,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
           labels: { factory_id: FACTORY, dispatch_id: "o9/c9/1", session_role: "orche" },
-          keep: true,
           title: "orche-9",
-        },
-      }),
+        }),
       openWorktree: async (request) => ({
         ok: true,
         value: {
@@ -7476,7 +7383,6 @@ test("scene noise count counts each suppression once and foreground L0 projects 
         (row) => row.status === "done" && row.eventType === "task.completed",
       ),
     );
-    // Second identical L1 inside cooldown is suppressed; a fresh L1 queues the next flush.
     gate.ingest({
       sessionKey: FACTORY,
       factoryId: FACTORY,
@@ -7511,7 +7417,6 @@ test("scene noise count counts each suppression once and foreground L0 projects 
     expect(noiseEvents()[0]).toMatchObject({ count: 1 });
     expect((await hub.getSceneSnapshot()).summary.filteredNoiseCount).toBe(1);
 
-    // A foreground L0 projection is ordinary progress, not filtered noise.
     gate.ingest({
       sessionKey: FACTORY,
       factoryId: FACTORY,
@@ -7630,11 +7535,9 @@ function memoryPreferencesIo() {
 test("scene snapshot projects terminal parent/agent/where fields and collapses external shell noise", async () => {
   const { db } = memoryDb();
   const fake = fakeFactoryExec({
-    listAllHcTerminals: async () => ({
-      ok: true,
-      value: {
-        machines: [{ name: "gcp-vps", state: "connected" }],
-        terminals: [
+    listAllHcTerminals: async () =>
+      liveTerminals(
+        [
           {
             address: "gcp-vps/t9",
             name: "foreman",
@@ -7663,21 +7566,9 @@ test("scene snapshot projects terminal parent/agent/where fields and collapses e
             status: "idle",
           },
         ],
-      },
-    }),
-    getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-      ok: true,
-      value: {
-        address,
-        created_ms: null,
-        finished_ms: null,
-        status_ms: null,
-        foreground: null,
-        labels: {},
-        keep: true,
-        title: null,
-      },
-    }),
+        [{ name: "gcp-vps", state: "connected" }],
+      ),
+    getHcTerminalDetail: async (address) => terminalDetail(address),
   });
   const hub = await mountedHubOn(db, { factoryExec: fake.port });
   const scene = await hub.getSceneSnapshot?.();
@@ -7710,26 +7601,11 @@ test("adopted external identity rebinds across hub restart and projects into the
   const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
   try {
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "t1", name: "mindcore", agent: "omp", cwd: "/repo/mindcore", state: "live", status: "idle" }],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: "mindcore",
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([
+          { address: "t1", name: "mindcore", agent: "omp", cwd: "/repo/mindcore", state: "live", status: "idle" },
+        ]),
+      getHcTerminalDetail: async (address) => terminalDetail(address, { title: "mindcore" }),
     });
     const first = await mountedHubOn(shared, { factoryExec: fake.port });
     const adopted = await first.adoptExternalActor?.({ address: "t1", alias: "mindcore", duty: "PR 核验" });
@@ -7764,19 +7640,7 @@ test("hc label sync defaults on, writes mstar.alias/mstar.duty, and toggle persi
   const prefs = memoryPreferencesIo();
   try {
     const fake = fakeFactoryExec({
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: null,
-        },
-      }),
+      getHcTerminalDetail: async (address) => terminalDetail(address),
     });
     const hub = await mountedHubOn(shared, {
       factoryExec: fake.port,
@@ -7818,26 +7682,9 @@ test("chief prompt injects Live Foremen & Aliases roster and (none) when empty",
   try {
     const brain = fakeBrain({ reply: "收到" });
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "t1", name: "mindcore", state: "live", status: "idle" }],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: "mindcore",
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([{ address: "t1", name: "mindcore", state: "live", status: "idle" }]),
+      getHcTerminalDetail: async (address) => terminalDetail(address, { title: "mindcore" }),
     });
     const hub = await mountedHubOn(shared, { brain: brain.port, factoryExec: fake.port });
     expect((await hub.adoptExternalActor?.({ address: "t1", alias: "mindcore", duty: "PR 核验" }))?.ok).toBe(true);
@@ -7867,26 +7714,9 @@ test("chief prompt lists unclaimed live external Foremen with derived aliases wi
   try {
     const brain = fakeBrain({ reply: "收到" });
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "t1", cwd: "/repo/mindcore", state: "live", status: "idle" }],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: null,
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([{ address: "t1", cwd: "/repo/mindcore", state: "live", status: "idle" }]),
+      getHcTerminalDetail: async (address) => terminalDetail(address),
     });
     const hub = await mountedHubOn(shared, { brain: brain.port, factoryExec: fake.port });
     expect((await hub.sendChiefMessage?.("看下进度"))?.status).toBe("admitted");
@@ -7913,23 +7743,9 @@ test("sendToAlias routes adopted, managed, unadopted, taking-over, unknown and a
       t7: { factory_id: FACTORY, dispatch_id: "d-7", session_role: "orche" },
     };
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: { machines: [{ name: "local", state: "connected" }], terminals: [...terminals] },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: detailLabels[address] ?? {},
-          keep: true,
-          title: null,
-        },
-      }),
+      listAllHcTerminals: async () => liveTerminals(terminals),
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, { labels: detailLabels[address] ?? {} }),
     });
     const hub = await mountedHubOn(shared, { factoryExec: fake.port });
     const events: SceneEventIR[] = [];
@@ -8013,26 +7829,11 @@ test("sendToAlias dedupes identical sends to one exchange row and one observed e
   const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
   try {
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "t1", name: "mindcore", agent: "omp", state: "live", status: "idle" }],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: "mindcore",
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([
+          { address: "t1", name: "mindcore", agent: "omp", state: "live", status: "idle" },
+        ]),
+      getHcTerminalDetail: async (address) => terminalDetail(address, { title: "mindcore" }),
     });
     const hub = await mountedHubOn(shared, { factoryExec: fake.port });
     const events: SceneEventIR[] = [];
@@ -8057,30 +7858,14 @@ test("two live terminals sharing repo/cwd/role keep isolated identities and shel
   const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
   try {
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [
-            { address: "t1", name: "mindcore", agent: "omp", cwd: "/repo/mindcore", state: "live", status: "idle" },
-            { address: "t2", name: "mindcore", agent: "omp", cwd: "/repo/mindcore", state: "live", status: "idle" },
-            { address: "t3", name: "mindcore", agent: null, cwd: "/repo/mindcore", state: "live", status: "idle" },
-          ],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: { cwd: "/repo/mindcore" },
-          labels: {},
-          keep: true,
-          title: "mindcore",
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([
+          { address: "t1", name: "mindcore", agent: "omp", cwd: "/repo/mindcore", state: "live", status: "idle" },
+          { address: "t2", name: "mindcore", agent: "omp", cwd: "/repo/mindcore", state: "live", status: "idle" },
+          { address: "t3", name: "mindcore", agent: null, cwd: "/repo/mindcore", state: "live", status: "idle" },
+        ]),
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, { foreground: { cwd: "/repo/mindcore" }, title: "mindcore" }),
     });
     const hub = await mountedHubOn(shared, { factoryExec: fake.port });
     expect((await hub.adoptExternalActor?.({ address: "t1" }))?.ok).toBe(true);
@@ -8106,29 +7891,16 @@ test("derived-alias collision on upsert allocates a bounded numeric suffix", asy
   const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
   try {
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [
-            { address: "t1", name: "mindcore", agent: "omp", cwd: "/repo/mindcore", state: "live", status: "idle" },
-            { address: "t2", name: "t2", agent: "omp", cwd: "/repo/other", state: "live", status: "idle" },
-          ],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
+      listAllHcTerminals: async () =>
+        liveTerminals([
+          { address: "t1", name: "mindcore", agent: "omp", cwd: "/repo/mindcore", state: "live", status: "idle" },
+          { address: "t2", name: "t2", agent: "omp", cwd: "/repo/other", state: "live", status: "idle" },
+        ]),
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, {
           foreground: { cwd: address === "t1" ? "/repo/mindcore" : "/repo/other" },
-          labels: {},
-          keep: true,
           title: address === "t1" ? "mindcore" : "t2",
-        },
-      }),
+        }),
     });
     const hub = await mountedHubOn(shared, { factoryExec: fake.port });
     expect((await hub.adoptExternalActor?.({ address: "t1", alias: "t2" }))?.ok).toBe(true);
@@ -8185,31 +7957,18 @@ test("adopted external send carries expectedCwd without alias when sync is off a
   const prefs = memoryPreferencesIo();
   try {
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [
-            { address: "t1", name: "mindcore", state: "live", status: "idle", cwd: "/repo/mindcore" },
-            { address: "t2", name: "other", state: "live", status: "idle", cwd: "/repo/other" },
-            { address: "t3", name: "bare", state: "live", status: "idle" },
-          ],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
+      listAllHcTerminals: async () =>
+        liveTerminals([
+          { address: "t1", name: "mindcore", state: "live", status: "idle", cwd: "/repo/mindcore" },
+          { address: "t2", name: "other", state: "live", status: "idle", cwd: "/repo/other" },
+          { address: "t3", name: "bare", state: "live", status: "idle" },
+        ]),
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, {
           foreground:
             address === "t3" ? null : { cwd: address === "t1" ? "/repo/mindcore" : "/repo/other" },
-          labels: {},
-          keep: true,
           title: address === "t1" ? "mindcore" : address === "t2" ? "other" : "bare",
-        },
-      }),
+        }),
       sendToAdoptedTerminal: async (request) => {
         if (request.expectedAlias === undefined && request.expectedCwd === undefined) {
           return { ok: false, code: "INVALID_INPUT" };
@@ -8271,26 +8030,12 @@ test("getSceneSnapshot exposes actual exchange values and hcLabelSyncEnabled sta
   const prefs = memoryPreferencesIo();
   try {
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "t1", name: "mindcore", state: "live", status: "idle", cwd: "/repo/mindcore" }],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: { cwd: "/repo/mindcore" },
-          labels: {},
-          keep: true,
-          title: "mindcore",
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([
+          { address: "t1", name: "mindcore", state: "live", status: "idle", cwd: "/repo/mindcore" },
+        ]),
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, { foreground: { cwd: "/repo/mindcore" }, title: "mindcore" }),
     });
     const nowMs = 12345;
     const hub = await mountedHubOn(shared, {
@@ -8361,19 +8106,8 @@ test("track-2 capture ingests deduped hc envelopes with zero LLM calls and skips
           ].join("\n"),
         },
       }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: address === "local/tM" ? { factory_id: FACTORY } : {},
-          keep: true,
-          title: null,
-        },
-      }),
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, { labels: address === "local/tM" ? { factory_id: FACTORY } : {} }),
     });
     const hub = eventCoreHub(shared, {
       factoryExec: fake.port,
@@ -8431,29 +8165,16 @@ test("generic upsert writes labels only for non-readonly non-takeover targets an
     let t1Labels: Record<string, string> = {};
     let t1Title: string | null = "alpha";
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [
-            { address: "t1", name: t1Title ?? "t1", state: "live", status: "idle" },
-            { address: "t2", name: "t2", state: "live", status: "idle" },
-          ],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
+      listAllHcTerminals: async () =>
+        liveTerminals([
+          { address: "t1", name: t1Title ?? "t1", state: "live", status: "idle" },
+          { address: "t2", name: "t2", state: "live", status: "idle" },
+        ]),
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, {
           labels: address === "t1" ? t1Labels : {},
-          keep: true,
           title: address === "t1" ? t1Title : null,
-        },
-      }),
+        }),
     });
     const hub = await mountedHubOn(shared, {
       factoryExec: fake.port,
@@ -8506,29 +8227,17 @@ test("rename after adoption keeps stored alias and routes while unadopted rename
     let liveLabel = "alpha";
     let liveName = "alpha";
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [
-            { address: "t1", name: liveName, state: "live", status: "idle", cwd: "/repo/t1" },
-            { address: "t2", name: liveName, state: "live", status: "idle", cwd: "/repo/t2" },
-          ],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
+      listAllHcTerminals: async () =>
+        liveTerminals([
+          { address: "t1", name: liveName, state: "live", status: "idle", cwd: "/repo/t1" },
+          { address: "t2", name: liveName, state: "live", status: "idle", cwd: "/repo/t2" },
+        ]),
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, {
           foreground: { cwd: `/repo/${address}` },
           labels: address === "t1" || address === "t2" ? { "mstar.alias": liveLabel } : {},
-          keep: true,
           title: liveName,
-        },
-      }),
+        }),
     });
     const hub = await mountedHubOn(shared, {
       factoryExec: fake.port,
@@ -8541,7 +8250,6 @@ test("rename after adoption keeps stored alias and routes while unadopted rename
     expect((await hub.adoptExternalActor?.({ address: "t1", alias: "alpha" }))?.ok).toBe(true);
     expect((await hub.upsertActorIdentity?.({ address: "t2", alias: "ro", adoptionMode: "readonly_external" }))?.ok).toBe(true);
     expect(fake.calls.filter((call) => call.method === "setHcTerminalLabels")).toHaveLength(1);
-    // Live label/name changes after adoption; the stored alias and adoption mode stay authoritative.
     liveLabel = "gamma";
     liveName = "gamma";
 
@@ -8580,26 +8288,9 @@ test("secret-shaped duty is redacted in snapshot, chief prompt and persisted ide
   try {
     const brain = fakeBrain({ reply: "收到" });
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "t1", name: "mindcore", state: "live", status: "idle" }],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: "mindcore",
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([{ address: "t1", name: "mindcore", state: "live", status: "idle" }]),
+      getHcTerminalDetail: async (address) => terminalDetail(address, { title: "mindcore" }),
     });
     const hub = await mountedHubOn(shared, { brain: brain.port, factoryExec: fake.port });
     expect(
@@ -8753,19 +8444,7 @@ test("upsertActorIdentity maps alias conflicts and invalid input and listActorEx
   const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
   try {
     const fake = fakeFactoryExec({
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: null,
-        },
-      }),
+      getHcTerminalDetail: async (address) => terminalDetail(address),
     });
     const hub = await mountedHubOn(shared, { factoryExec: fake.port });
     expect((await hub.upsertActorIdentity?.({ address: "t1", alias: "mindcore" }))?.ok).toBe(true);
@@ -8804,29 +8483,17 @@ test("getSceneSnapshot projects multi-repo, harnessSummary, outbox source/target
         ok: true,
         value: path.includes("alpha") ? repoA : path.includes("beta") ? repoB : repoUnbound,
       }),
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [
-            { address: "local/t1", name: "managed-orche", agent: "omp", cwd: "/repos/alpha", state: "live", status: "working" },
-            { address: "local/t2", name: "adopted-orche", agent: "omp", cwd: "/repos/alpha", state: "live", status: "idle" },
-          ],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
+      listAllHcTerminals: async () =>
+        liveTerminals([
+          { address: "local/t1", name: "managed-orche", agent: "omp", cwd: "/repos/alpha", state: "live", status: "working" },
+          { address: "local/t2", name: "adopted-orche", agent: "omp", cwd: "/repos/alpha", state: "live", status: "idle" },
+        ]),
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, {
           foreground: { cwd: "/repos/alpha" },
           labels: address === "local/t1" ? { factory_id: factoryIdValue, session_role: "orche" } : {},
-          keep: true,
           title: address === "local/t1" ? "managed-orche" : "adopted-orche",
-        },
-      }),
+        }),
     });
     const first = await mountedHubOn(shared, {
       factoryExec: fake.port,
@@ -8958,53 +8625,33 @@ test("buildChiefPrompt injects live decisions, alarms, machines, repos, active o
         ok: true,
         value: { ...ATTACHED_REPO, repoHandle: `repo_${path.slice(-1).repeat(2)}`, displayName: `repo-${path.slice(-1)}` },
       }),
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [
-            { name: "local", state: "connected" },
-            { name: "gcp-vps", state: "offline" },
-          ],
-          terminals: [
+      listAllHcTerminals: async () =>
+        liveTerminals(
+          [
             { address: "local/t1", name: "alpha-orche", state: "live", status: "working" },
             { address: "local/t2", name: "beta-orche", state: "live", status: "idle" },
           ],
-        },
-      }),
+          [
+            { name: "local", state: "connected" },
+            { name: "gcp-vps", state: "offline" },
+          ],
+        ),
       getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => {
         if (address === "local/t1") {
-          return {
-            ok: true,
-            value: {
-              address,
-              created_ms: null,
-              finished_ms: null,
-              status_ms: null,
-              foreground: null,
-              labels: {
-                factory_id: managedFactoryId,
-                session_role: "orche",
-                pr_ref: "org/repo#42",
-                "mstar.alias": "alpha-orch",
-              },
-              keep: true,
-              title: "alpha-orche",
+          return terminalDetail(address, {
+            labels: {
+              factory_id: managedFactoryId,
+              session_role: "orche",
+              pr_ref: "org/repo#42",
+              "mstar.alias": "alpha-orch",
             },
-          };
+            title: "alpha-orche",
+          });
         }
-        return {
-          ok: true,
-          value: {
-            address,
-            created_ms: null,
-            finished_ms: null,
-            status_ms: null,
-            foreground: null,
-            labels: { "mstar.alias": "beta-orch" },
-            keep: true,
-            title: "beta-orche",
-          },
-        };
+        return terminalDetail(address, {
+          labels: { "mstar.alias": "beta-orch" },
+          title: "beta-orche",
+        });
       },
     });
     const hub = await mountedHubOn(shared, {
@@ -9108,30 +8755,14 @@ test("acknowledgeDecision reconciles outbox and alarm ledgers, writes mstar view
     const decideCalls: unknown[] = [];
     const sentTexts: string[] = [];
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [
-            { address: "t1", name: "alpha-orch", state: "live", status: "idle" },
-            { address: "t2", name: "beta-orch", state: "live", status: "idle" },
-            { address: "t3", name: "ro-orch", state: "live", status: "idle" },
-          ],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: detailLabels[address] ?? {},
-          keep: true,
-          title: address,
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([
+          { address: "t1", name: "alpha-orch", state: "live", status: "idle" },
+          { address: "t2", name: "beta-orch", state: "live", status: "idle" },
+          { address: "t3", name: "ro-orch", state: "live", status: "idle" },
+        ]),
+      getHcTerminalDetail: async (address) =>
+        terminalDetail(address, { labels: detailLabels[address] ?? {}, title: address }),
       sendToAdoptedTerminal: async (request) => {
         sentTexts.push(request.text);
         return { ok: true, value: { sent: true } };
@@ -9229,7 +8860,6 @@ test("acknowledgeDecision reconciles outbox and alarm ledgers, writes mstar view
     const row = shared.connection.prepare("SELECT status FROM hub_outbox WHERE card_id = ?").get("card-1") as { status: string };
     expect(row.status).toBe("acknowledged");
 
-    // Retry after ledger settlement keeps acknowledged true and re-attempts delivery only.
     expect(await hub.acknowledgeDecision?.({ decisionId: "card-1", optionId: "approve", source: "outbox" })).toMatchObject({
       ok: true,
       acknowledged: true,
@@ -9306,26 +8936,9 @@ test("acknowledgeDecision retries a TAKING_OVER deferred send-back after handove
   try {
     const sends: string[] = [];
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "t1", name: "alpha", state: "live", status: "idle" }],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: address,
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([{ address: "t1", name: "alpha", state: "live", status: "idle" }]),
+      getHcTerminalDetail: async (address) => terminalDetail(address, { title: address }),
       sendToAdoptedTerminal: async (request) => {
         sends.push(request.text);
         return { ok: true, value: { sent: true } };
@@ -9473,13 +9086,11 @@ test("getSceneSnapshot decisions carries outbox key/revision/actorId and mstar_v
     });
     expect(view?.options).toEqual([{ id: "approve", label: "Approve" }]);
 
-    // W2 projectUnifiedL2Cards-compatible fields feed the unified card list.
     const unified = view === undefined ? [] : [view];
     expect(unified[0]?.source).toBe("mstar_view");
     expect(unified[0]?.key).toBe("approve");
     expect(unified[0]?.revision).toBe(2);
 
-    // mstar_view acknowledge uses the exact factory bridge and matching key/revision.
     const acked = await hub.acknowledgeDecision?.({
       decisionId: "view::approve",
       optionId: "approve",
@@ -9569,30 +9180,13 @@ test("acknowledgeDecision blocks TAKING_OVER, unclaimed and readonly targets wit
   try {
     let sendCalls = 0;
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [
-            { address: "t1", name: "alpha", state: "live", status: "idle" },
-            { address: "t2", name: "beta", state: "live", status: "idle" },
-            { address: "t3", name: "ro", state: "live", status: "idle" },
-          ],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: address,
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([
+          { address: "t1", name: "alpha", state: "live", status: "idle" },
+          { address: "t2", name: "beta", state: "live", status: "idle" },
+          { address: "t3", name: "ro", state: "live", status: "idle" },
+        ]),
+      getHcTerminalDetail: async (address) => terminalDetail(address, { title: address }),
       sendToAdoptedTerminal: async () => {
         sendCalls += 1;
         return { ok: true, value: { sent: true } };
@@ -9630,28 +9224,10 @@ test("acknowledgeDecision blocks TAKING_OVER, unclaimed and readonly targets wit
     });
     expect(readonly).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "UNADOPTED_EXTERNAL" });
 
-    // Retryable send failure keeps the ledger ack and reports honest code.
     const failing = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "t4", name: "gamma", state: "live", status: "idle" }],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: address,
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([{ address: "t4", name: "gamma", state: "live", status: "idle" }]),
+      getHcTerminalDetail: async (address) => terminalDetail(address, { title: address }),
       sendToAdoptedTerminal: async () => ({ ok: false, code: "IO_FAILED" }),
     });
     const hub2 = await mountedHubOn(shared, { factoryExec: failing.port, hubMind: null, factoryMindFor: () => null });
@@ -9864,7 +9440,6 @@ test("refreshProjectHarnessState refreshes + watches bridges, projects snapshot 
       updatedAtMs: 9_000,
       source: "snapshot",
     });
-    // A second refresh reuses the same bridge and does not duplicate the watch.
     const startsBefore = watchStarts.length;
     await hub.refreshProjectHarnessState?.(beta!.id);
     expect(watchStarts.length).toBe(startsBefore);
@@ -9938,7 +9513,6 @@ test("hub watch drain pump updates harnessSummary from watched events without a 
     const before = (await hub.getSceneSnapshot?.())?.factories.find((f) => f.id === alpha!.id)?.harnessSummary;
     expect(before).toMatchObject({ activeWorkflows: 1, source: "snapshot" });
 
-    // Simulate a .mstar change picked up by the watch queue while the bridge snapshot updates.
     workflowCount = 2;
     await secondSnapshot.promise;
     await settle();
@@ -10002,12 +9576,10 @@ test("chief prompt redacts secret-shaped memory and history and enforces one tot
   expect(prompt).toContain("KEEP-MEMORY-MARKER");
   expect(prompt).not.toContain("supersecretvalue123");
   expect(prompt).not.toContain("sk-abcdefghijklmnop1234567890");
-  // History entry from the first turn is redacted too.
   expect((await hub.sendChiefMessage("记住：第二轮")).status).toBe("admitted");
   await chiefConversationWith(hub, 4);
   const second = brain.prompts()[1] ?? "";
   expect(second).not.toContain("historysecret999");
-  // Oversized input/memory is truncated honestly rather than unbounded.
   const huge = "记住：" + "x".repeat(20_000);
   expect((await hub.sendChiefMessage(huge)).status).toBe("admitted");
   await chiefConversationWith(hub, 6);
@@ -10289,7 +9861,6 @@ test("mstar view decide is idempotent for a duplicate owner click and acknowledg
     await hub.refreshProjectHarnessState?.(alpha!.id);
     await hub.refreshProjectHarnessState?.(beta!.id);
 
-    // W2 recordDecision calls bridge.decide first; acknowledgeDecision repeats the identical request.
     const alphaBridge = await hub.acknowledgeDecision?.({
       decisionId: "view::alpha",
       optionId: "yes",
@@ -10300,7 +9871,6 @@ test("mstar view decide is idempotent for a duplicate owner click and acknowledg
     expect(decideCalls[0]?.repoHandle).toBe("repo_aaaaaaaaaaaaaaaa");
     expect(decideCalls[0]?.bundle).toBe("bundle-alpha-1");
 
-    // Duplicate identical call returns ok idempotently without a second CLI call.
     const repeat = await hub.acknowledgeDecision?.({
       decisionId: "view::alpha",
       optionId: "yes",
@@ -10309,7 +9879,6 @@ test("mstar view decide is idempotent for a duplicate owner click and acknowledg
     expect(repeat).toMatchObject({ ok: true, acknowledged: true });
     expect(decideCalls).toHaveLength(1);
 
-    // Beta decision routes to beta's repo, never alpha's bridge.
     const betaDecision = await hub.acknowledgeDecision?.({
       decisionId: "view::beta",
       optionId: "yes",
@@ -10321,7 +9890,6 @@ test("mstar view decide is idempotent for a duplicate owner click and acknowledg
     expect(decideCalls[1]?.bundle).toBe("bundle-beta-1");
     await hub.dispose();
 
-    // View decide failure is surfaced structurally instead of "already delivered".
     const { db: db2 } = memoryDb();
     const shared2: LeaseDb = { path: db2.path, connection: db2.connection, close: () => {} };
     try {
@@ -10347,7 +9915,6 @@ test("mstar view decide is idempotent for a duplicate owner click and acknowledg
       db2.close();
     }
 
-    // mstarView: null disables all bridge construction and refuses mstar_view decisions honestly.
     const { db: db3 } = memoryDb();
     try {
       const hub3 = await mountedHubOn(db3, {
@@ -10679,7 +10246,6 @@ test("multi-repo factory aggregates harness summaries, routes mstar_view decisio
       repoHandle: "repo_bbbbbbbbbbbbbbbb",
     });
 
-    // lock decision omits `option` and routes to repo-a.
     expect(
       await hub.acknowledgeDecision?.({
         decisionId: "dec-lock-a",
@@ -10691,7 +10257,6 @@ test("multi-repo factory aggregates harness summaries, routes mstar_view decisio
     expect(decideCalls[0]?.action).toBe("lock-direction");
     expect("option" in decideCalls[0]!).toBe(false);
 
-    // choice decision sends action="select", option="opt-b", supersedes="dec-prev-99" to repo-b.
     expect(
       await hub.acknowledgeDecision?.({
         decisionId: "dec-choice-b",
@@ -10725,26 +10290,9 @@ test("I-000427: outbox card calls bridge.decide before sendToAlias, preserves ex
         ok: true,
         value: { ...ATTACHED_REPO, repoHandle: "repo_427" },
       }),
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "t1", name: "alpha", state: "live", status: "idle" }],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: address,
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([{ address: "t1", name: "alpha", state: "live", status: "idle" }]),
+      getHcTerminalDetail: async (address) => terminalDetail(address, { title: address }),
       mstarViewDecide: async () => {
         viewCalls += 1;
         callOrder.push("view");
@@ -10810,7 +10358,6 @@ test("I-000427: outbox card calls bridge.decide before sendToAlias, preserves ex
     expect(sendCalls).toBe(0);
     expect(callOrder).toEqual(["view"]);
 
-    // Attempt 2: view succeeds, send fails -> viewSettled becomes true, deliveredToOrche stays false.
     failView = false;
     failSend = true;
     const a2 = await hub.acknowledgeDecision?.({
@@ -10828,7 +10375,6 @@ test("I-000427: outbox card calls bridge.decide before sendToAlias, preserves ex
     expect(sendCalls).toBe(1);
     expect(callOrder).toEqual(["view", "view", "send"]);
 
-    // Attempt 3: retry skips already-settled view decide and only retries sendToAlias.
     failSend = false;
     const a3 = await hub.acknowledgeDecision?.({
       decisionId: "card-427",
@@ -10857,26 +10403,9 @@ test("takingOverKeys persist across hub restart and suppress auto-send and label
     let sendCalls = 0;
     let labelCalls = 0;
     const fake = fakeFactoryExec({
-      listAllHcTerminals: async () => ({
-        ok: true,
-        value: {
-          machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "t1", name: "alpha", state: "live", status: "idle" }],
-        },
-      }),
-      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
-        ok: true,
-        value: {
-          address,
-          created_ms: null,
-          finished_ms: null,
-          status_ms: null,
-          foreground: null,
-          labels: {},
-          keep: true,
-          title: address,
-        },
-      }),
+      listAllHcTerminals: async () =>
+        liveTerminals([{ address: "t1", name: "alpha", state: "live", status: "idle" }]),
+      getHcTerminalDetail: async (address) => terminalDetail(address, { title: address }),
       setHcTerminalLabels: async () => {
         labelCalls += 1;
         return { ok: true, value: { address: "t1", labels: {} } };
@@ -10897,7 +10426,6 @@ test("takingOverKeys persist across hub restart and suppress auto-send and label
     await hub1.setTakingOver?.("t1", true);
     await hub1.dispose();
 
-    // Restart Hub on the same SQLite DB -> TAKING_OVER must remain active.
     const hub2 = await mountedHubOn(shared, {
       factoryExec: fake.port,
       hubMind: null,
@@ -10911,7 +10439,6 @@ test("takingOverKeys persist across hub restart and suppress auto-send and label
     expect((await hub2.upsertActorIdentity?.({ address: "t1", alias: "alpha", duty: "updated" }))?.ok).toBe(true);
     expect(labelCalls).toBe(1);
 
-    // Clearing TAKING_OVER removes persisted keys across a subsequent restart.
     await hub2.setTakingOver?.("t1", false);
     await hub2.dispose();
 
@@ -10986,7 +10513,6 @@ test("dispatchIntent preserves Herdr .md template at index 0 and honors explicit
     readinessWait: async () => {},
   });
 
-  // Without context.templateName, templates[0] (the Herdr .md template) is NOT filtered out.
   expect(
     await hub.dispatchIntent(
       FACTORY,
@@ -10997,7 +10523,6 @@ test("dispatchIntent preserves Herdr .md template at index 0 and honors explicit
   const firstSpec = fake.calls.filter((call) => call.method === "runSession")[0]?.args[0] as RunSessionRequest;
   expect(firstSpec.templateName).toBe("mstar-foreman.md");
 
-  // With explicit context.templateName matching id, the plain template is chosen.
   expect(
     await hub.dispatchIntent(
       FACTORY,
@@ -11049,7 +10574,6 @@ test("dispatchIntent matches a unique bound repo from intent.task and reports ho
   await hub.attachRepo("/fixture/alpha-web", factory!.id);
   await hub.attachRepo("/fixture/beta-api", factory!.id);
 
-  // Unique match by displayName succeeds without explicit repoHandle.
   const matched = await hub.dispatchIntent(
     factory!.id,
     { factoryId: factory!.id, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "codex" },
@@ -11061,7 +10585,6 @@ test("dispatchIntent matches a unique bound repo from intent.task and reports ho
   };
   expect(createCall.repoHandle).toBe("repo_alpha-web");
 
-  // Ambiguous task naming no repo fails with honest Chinese guidance listing mounted repo names.
   const ambiguous = await hub.dispatchIntent(
     factory!.id,
     { factoryId: factory!.id, orderId: "o2", cellId: "c2", attemptNo: 1, dispatchId: "o2/c2/1", workerProfile: "codex" },
@@ -11135,7 +10658,6 @@ test("recoverTrackedDispatches tries subsequent mounted repos when the first ope
 });
 
 test("non-whitelist engine falls back to WorkTemplate foreman/Herdr template or reports honest WORKER_PROFILE_UNSUPPORTED", async () => {
-  // Case 1: chief dispatch with intentContext returning null and NO templates reports WORKER_PROFILE_UNSUPPORTED + Chinese message.
   {
     const { db } = memoryDb();
     const fake = fakeFactoryExec();
@@ -11168,7 +10690,6 @@ test("non-whitelist engine falls back to WorkTemplate foreman/Herdr template or 
     await hub.dispose();
   }
 
-  // Case 2: chief dispatch + launchFactoryOrche fall back to a saved WorkTemplate with a valid foreman engine.
   {
     const { db } = memoryDb();
     const fake = fakeFactoryExec();
@@ -11260,20 +10781,17 @@ test("ensureChiefSession forwards model and setChiefModel switches in place, fal
     resolveChiefModel: () => currentModel,
   });
 
-  // First turn opens with initial model from resolveChiefModel.
   expect((await hub.sendChiefMessage("first")).status).toBe("admitted");
   await chiefConversationWith(hub, 2);
   expect(openRequests).toHaveLength(1);
   expect(openRequests[0]?.model).toEqual({ provider: "anthropic", modelId: "claude-a" });
 
-  // Idle switch via supported setModel updates in place without closing or reopening.
   currentModel = { provider: "anthropic", modelId: "claude-b" };
   expect(await hub.setChiefModel(currentModel)).toBe(true);
   expect(setModelCalls).toEqual([{ provider: "anthropic", modelId: "claude-b" }]);
   expect(closeCount).toBe(0);
   expect(openRequests).toHaveLength(1);
 
-  // Failed setModel closes and forces reopen on next turn.
   nextSetModelResult = { ok: false, code: "UNSUPPORTED", message: "unsupported" };
   currentModel = { provider: "openai", modelId: "gpt-5" };
   expect(await hub.setChiefModel(currentModel)).toBe(true);
@@ -11283,7 +10801,6 @@ test("ensureChiefSession forwards model and setChiefModel switches in place, fal
   expect(openRequests).toHaveLength(2);
   expect(openRequests[1]?.model).toEqual({ provider: "openai", modelId: "gpt-5" });
 
-  // Busy turn defers switching until idle.
   holdNextTurn = true;
   expect((await hub.sendChiefMessage("third-busy")).status).toBe("admitted");
   await waitFor(() => releaseTurn !== null);
@@ -11293,13 +10810,11 @@ test("ensureChiefSession forwards model and setChiefModel switches in place, fal
   releaseTurn!();
   await chiefConversationWith(hub, 6);
 
-  // Next idle turn opens/switches with the deferred model.
   nextSetModelResult = { ok: true, value: undefined };
   expect((await hub.sendChiefMessage("fourth-after-defer")).status).toBe("admitted");
   await chiefConversationWith(hub, 8);
   expect(setModelCalls[setModelCalls.length - 1]).toEqual({ provider: "anthropic", modelId: "claude-c" });
 
-  // setChiefModel(null) closes the session and clears the model on reopen.
   currentModel = null;
   expect(await hub.setChiefModel(null)).toBe(true);
   expect(closeCount).toBe(2);
@@ -11333,12 +10848,10 @@ test("externalHcEvents emits debounced SceneEventIR for external lifecycle event
   await waitUntil(() => sceneEvents.length === 1);
   expect(sceneEvents[0]).toMatchObject({ kind: "actor_blocked", actorId: "ext-1" });
 
-  // Verify create emits actor_started.
   await hub.externalHcEvents!.processEvents([{ type: "create", address: "ext-2" }]);
   await waitUntil(() => sceneEvents.length === 2);
   expect(sceneEvents[1]).toMatchObject({ kind: "actor_started", actorId: "ext-2" });
 
-  // Verify dispose clears pending debounce timer so no post-dispose event fires.
   await hub.externalHcEvents!.processEvents([{ type: "activity", address: "ext-3" }]);
   await hub.dispose();
   await new Promise((resolve) => setTimeout(resolve, 60));
