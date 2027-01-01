@@ -1,7 +1,8 @@
 import { expect, open, test } from "nsh/test";
 import { AGENT_CATALOG } from "../agents-hub-catalog";
 import * as OnboardingViewModule from "./OnboardingView";
-import { engineIcon, onboardingSceneState } from "./OnboardingView";
+import { engineIcon } from "../agents-hub-engine";
+import { onboardingSceneState } from "./OnboardingView";
 import * as uiPrimitives from "./ui-primitives";
 
 const PROBE = "../../probes/onboarding/App.tsx";

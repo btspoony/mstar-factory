@@ -27,7 +27,6 @@ import {
   engineIcon,
   engineStateDisplay,
 } from "../agents-hub-engine";
-export { engineIcon };
 import type {
   EngineChoiceState,
   EngineFlow,

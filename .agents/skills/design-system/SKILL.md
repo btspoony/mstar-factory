@@ -1,7 +1,7 @@
 ---
 name: design-system
 description: "Use before editing UI styles, tokens, primitives, or layout components in mstar-factory's NSH desktop app: read DESIGN.md, DESIGN.dark.md, apps/desktop/theme.json, and design-system/ux-contract.json. Read-only; no Morning Star CLI required to read."
-sync_commit: "d7d0416adec2bd3b05105b1cd7cbbde82d0addf2"
+sync_commit: "c3b6595e379ffa72437232aa795990d398ef945d"
 kind: "design-system"
 covered_paths:
   - "DESIGN.md"
