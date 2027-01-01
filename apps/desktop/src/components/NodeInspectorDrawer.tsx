@@ -1241,7 +1241,10 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               onPress={() => props.onOpenActorSubCanvas?.(drawerActorId)}
               class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge px-2.5 py-1 hover:bg-surface-hover ${focusRing}`}
             >
-              <Text class="text-(length:--text-label) text-accent">进入专属子画布 ↗</Text>
+              <View class="flex-row items-center gap-1">
+                <Text class="text-(length:--text-label) text-accent">进入专属子画布</Text>
+                <DecorativeGlyph glyph="↗" class="text-(length:--text-label) text-accent" />
+              </View>
             </Button>
           ) : null}
         </View>
@@ -1338,7 +1341,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
 
   const renderBriefBody = (node: CanvasNodeItem) => {
     const isBlocked = () => node.status === "blocked";
-    const drawerActorId = props.actor?.id ?? null;
     const filesText = () =>
       node.files.length > 0 ? node.files.join(", ") : "无";
     const actorAlias = bareAlias(props.actor?.alias ?? "");
@@ -1423,7 +1425,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               </Text>
             </View>
           </View>
-          <View class="gap-1 rounded-(--radius-sm) bg-surface-raised px-2.5 py-1.5">
+          <View class="gap-1 px-0.5">
             <KvRow label="@别名" value={actorAlias === "" ? "—" : `@${actorAlias}`} />
             <KvRow label="分工" value={`${nodeRoleText(node)}（${node.title}）`} />
             <KvRow label="已耗时" value={nodeElapsed(node)} />

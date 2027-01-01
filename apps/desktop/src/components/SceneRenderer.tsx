@@ -48,6 +48,7 @@ import {
   tangentAngleAt,
 } from "./canvas-routing";
 import type { EdgeSide, Point, Rect, RouteGeometry } from "./canvas-routing";
+import { DecorativeGlyph } from "./OnboardingView";
 
 export type SceneRendererId = "factory-soft-dashboard" | "plain-list" | (string & {});
 
@@ -419,6 +420,8 @@ const MM_HEIGHT = 110;
 const MM_WORLD_WIDTH = 1120;
 const MM_WORLD_HEIGHT = 660;
 const CANVAS_NARROW_BREAKPOINT = 900;
+const CANVAS_HUD_COMPACT_BREAKPOINT = 680;
+const BOTTOM_HUD_SAFE = 68;
 const NODE_DIM_OPACITY = 0.18;
 
 interface ZoneModel {
@@ -1748,6 +1751,10 @@ function FactoryDashboardCanvas(props: {
     return width > 0 && width < CANVAS_NARROW_BREAKPOINT;
   };
   const worldWidth = () => (narrow() ? Math.max(320, Math.round(vpBox().width) - 88) : WORLD_WIDTH);
+  const hudCompact = () => {
+    const width = vpBox().width;
+    return width > 0 && width < CANVAS_HUD_COMPACT_BREAKPOINT;
+  };
 
   interface CachedBox {
     readonly pageX: number;
@@ -1829,14 +1836,26 @@ function FactoryDashboardCanvas(props: {
     });
   };
 
+  const l1SpanHeight = (): number | null => {
+    const id = subCanvasId();
+    if (id === null) return null;
+    const stage = Math.max(320, worldWidth() - 88);
+    const model = buildLevel1Model(ir(), id, stage);
+    return model !== null ? model.layout.height + 58 + 72 : null;
+  };
+
   const fitCanvas = (size?: { readonly width: number; readonly height: number }) => {
     const vw = size?.width || vpBox().width || 1040;
     const vh = size?.height || vpBox().height || 700;
     const spanW = vw < CANVAS_NARROW_BREAKPOINT ? Math.max(320, Math.round(vw) - 88) : 1100;
-    const scale = Math.min(1.00, Math.max(0.55, Math.min((vw - 30) / spanW, (vh - 36) / 620)));
+    const l1Height = l1SpanHeight();
+    // Reserve bottom HUD clearance for L1 and compact canvases; wide L0 keeps the locked 620px fit contract.
+    const usableH = Math.max(240, vh - (l1Height !== null || hudCompact() ? BOTTOM_HUD_SAFE : 0));
+    const spanH = l1Height ?? 620;
+    const scale = Math.min(1.00, Math.max(0.55, Math.min((vw - 30) / spanW, (usableH - 36) / spanH)));
     const nextZoom = clampDashboardZoom(scale);
     zoom.set(nextZoom);
-    setPanBoth(Math.max(8, (vw - spanW * nextZoom) / 2), Math.max(8, (vh - 620 * nextZoom) / 2));
+    setPanBoth(Math.max(8, (vw - spanW * nextZoom) / 2), Math.max(8, (usableH - spanH * nextZoom) / 2));
     actions().onZoomChange?.(Math.round(nextZoom * 100));
   };
 
@@ -2061,6 +2080,7 @@ function FactoryDashboardCanvas(props: {
       zoomOpacity.set(1);
       zoomScale.set(1);
       subCanvasId.set(nextId);
+      if (autoFit() && vpBox().width > 0) fitCanvas();
       scheduleLayoutMeasure();
       return;
     }
@@ -2071,6 +2091,7 @@ function FactoryDashboardCanvas(props: {
       transitionTimer = undefined;
       if (disposed) return;
       subCanvasId.set(nextId);
+      if (autoFit() && vpBox().width > 0) fitCanvas();
       scheduleLayoutMeasure();
       void zoomOpacity.timing(1, { duration: SUB_CANVAS_TRANSITION_MS / 2 });
       void zoomScale.timing(1, { duration: SUB_CANVAS_TRANSITION_MS / 2 });
@@ -2425,11 +2446,13 @@ function FactoryDashboardCanvas(props: {
         testID="scene-crumb-global"
         accessibilityLabel="返回全局画布"
         onPress={exitSubCanvas}
-        class={`rounded-(--radius-full) px-1.5 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
+        class={`flex-row items-center gap-1 rounded-(--radius-full) border border-edge-strong bg-surface px-2 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
       >
-        <Text class="text-(length:--text-label) font-medium text-ink-dim">全局画布</Text>
+        <DecorativeGlyph glyph="‹" class="text-(length:--text-label) font-semibold text-accent" />
+        <Text class="text-(length:--text-label) font-semibold text-accent">返回全局 (Esc)</Text>
       </Button>
-      <Text class="text-(length:--text-label) text-ink-faint">›</Text>
+      <Text class="text-(length:--text-label) text-ink-dim">全局画布</Text>
+      <DecorativeGlyph glyph="›" class="text-(length:--text-label) text-ink-faint" />
       <Text testID="scene-crumb-current" style={{ color: token("accent") }} class="text-(length:--text-label) font-semibold">
         {subAliasTitle(model.parent)}
       </Text>
@@ -3176,7 +3199,7 @@ function FactoryDashboardCanvas(props: {
                   class={`min-h-6 min-w-6 items-center justify-center rounded-(--radius-sm) hover:bg-surface-hover ${FOCUS_RING}`}
                   style={{ width: 24, height: 24 }}
                 >
-                  <Text class="text-(length:--text-label) text-ink-faint">−</Text>
+                  <DecorativeGlyph glyph="−" class="text-(length:--text-label) text-ink-faint" />
                 </Button>
               </View>
               <View
@@ -3226,12 +3249,14 @@ function FactoryDashboardCanvas(props: {
           onMouseEnter={() => hoveredId.set(null)}
           style={{ right: 14, bottom: 14, zIndex: 20, pointerEvents: "box-none" }}
         >
-          <View
-            class="rounded-(--radius-full) border px-2 py-1"
-            style={{ backgroundColor: withAlpha(token("chrome-bg"), 0.88), borderColor: token("edge"), boxShadow: floatShadow }}
-          >
-            <StatusLegend />
-          </View>
+          {hudCompact() ? null : (
+            <View
+              class="rounded-(--radius-full) border px-2 py-1"
+              style={{ backgroundColor: withAlpha(token("chrome-bg"), 0.88), borderColor: token("edge"), boxShadow: floatShadow }}
+            >
+              <StatusLegend />
+            </View>
+          )}
           <View
             testID="scene-zoom-controls"
             class="flex-row items-center rounded-(--radius-full) border px-1.5 py-0.5"
@@ -3243,7 +3268,7 @@ function FactoryDashboardCanvas(props: {
               onPress={() => stepZoom(-0.12)}
               class={`min-h-6 min-w-6 items-center justify-center rounded-(--radius-full) px-2 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
             >
-              <Text class="text-(length:--text-label) text-ink-dim">−</Text>
+              <DecorativeGlyph glyph="−" class="text-(length:--text-label) text-ink-dim" />
             </Button>
             <View class="min-w-9 items-center justify-center px-1">
               <Text testID="scene-zoom-readout" class="text-(length:--text-label) font-mono text-ink-dim">{`${Math.round(zoom() * 100)}%`}</Text>
@@ -3254,7 +3279,7 @@ function FactoryDashboardCanvas(props: {
               onPress={() => stepZoom(0.12)}
               class={`min-h-6 min-w-6 items-center justify-center rounded-(--radius-full) px-2 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
             >
-              <Text class="text-(length:--text-label) text-ink-dim">+</Text>
+              <DecorativeGlyph glyph="+" class="text-(length:--text-label) text-ink-dim" />
             </Button>
             <Button
               testID="scene-fit-canvas"

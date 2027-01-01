@@ -1498,8 +1498,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     return map;
   };
 
-  const clusters = (): readonly FactoryClusterItem[] =>
-    projectFactoryClusters({
+  const scopeFactoryId = (): string | null => {
+    const scope = projectScope();
+    return scope === "all" ? null : scope;
+  };
+
+  const clusters = (): readonly FactoryClusterItem[] => {
+    const list = projectFactoryClusters({
       factories: factories(),
       conversations: conversations(),
       alarms: alarms(),
@@ -1510,6 +1515,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       repoLabelsByFactory: repoLabelsByFactory(),
       isMindLive: (factoryId) => isFactoryMindConnected(props.hub, factoryId),
     });
+    const scope = scopeFactoryId();
+    return scope === null ? list : list.filter((cluster) => cluster.id === scope);
+  };
 
   const l2SceneDecisions = (): readonly SceneDecisionIR[] => {
     const out: SceneDecisionIR[] = [];
@@ -1531,8 +1539,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     return out.filter((decision) => !globalAlarmIds.has(decision.id));
   };
 
-  const l2Cards = (): readonly L2DecisionCardItem[] =>
-    projectUnifiedL2Cards(alarms(), l2SceneDecisions(), l2Selections(), l2Resolved(), factoriesById(), l2Delivery());
+  const l2Cards = (): readonly L2DecisionCardItem[] => {
+    const cards = projectUnifiedL2Cards(alarms(), l2SceneDecisions(), l2Selections(), l2Resolved(), factoriesById(), l2Delivery());
+    const scope = scopeFactoryId();
+    return scope === null ? cards : cards.filter((card) => card.factoryId === scope);
+  };
 
   const pendingL2Cards = () =>
     l2Cards().filter((card) => card.resolvedOptionId === null);
@@ -1788,28 +1799,47 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const sceneEvents = (): readonly SceneEventIR[] => [...hubSceneEvents(), ...localSceneEvents()];
 
-  const canvasIr = (): FactorySceneIR => {
+  const scopeSceneIr = (rawIr: FactorySceneIR, scope: string): FactorySceneIR => {
+    const actors = rawIr.actors.filter((actor) => actor.factoryId === scope);
+    const actorIds = new Set(actors.map((actor) => actor.id));
+    const machineIds = new Set(actors.map((actor) => actor.machineId));
+    const factories = rawIr.factories.filter((factory) => factory.id === scope);
+    const decisions = rawIr.decisions.filter(
+      (decision) => decision.factoryId === undefined || decision.factoryId === scope,
+    );
+    return {
+      ...rawIr,
+      factories,
+      machines: rawIr.machines.filter((machine) => machineIds.has(machine.id)),
+      actors,
+      exchanges: (rawIr.exchanges ?? []).filter((pair) => actorIds.has(pair.actorAId) || actorIds.has(pair.actorBId)),
+      recentExchanges: (rawIr.recentExchanges ?? []).filter(
+        (exchange) => actorIds.has(exchange.fromActorId) || actorIds.has(exchange.toActorId),
+      ),
+      decisions,
+      memories: rawIr.memories.filter(
+        (memory) => memory.factoryId === undefined || memory.factoryId === scope,
+      ),
+      summary: {
+        ...rawIr.summary,
+        activeFactories: factories.length,
+        runningActors: actors.filter((actor) => actor.state === "working").length,
+        externalActors: actors.filter((actor) => actor.kind === "external_hc").length,
+        pendingDecisions: decisions.length,
+        takingOverActors: actors.filter((actor) => actor.takingOver).length,
+        blockedActors: actors.filter((actor) => actor.state === "blocked").length,
+      },
+    };
+  };
+
+  const scopedSceneIr = (): FactorySceneIR => {
+    const scope = scopeFactoryId();
     const rawIr = sceneIr();
-    const scope = projectScope();
-    const ir: FactorySceneIR = scope === "all" ? rawIr : (() => {
-      const actors = rawIr.actors.filter((actor) => actor.factoryId === scope);
-      const actorIds = new Set(actors.map((actor) => actor.id));
-      const machineIds = new Set(actors.map((actor) => actor.machineId));
-      return {
-        ...rawIr,
-        factories: rawIr.factories.filter((factory) => factory.id === scope),
-        machines: rawIr.machines.filter((machine) => machineIds.has(machine.id)),
-        actors,
-        exchanges: (rawIr.exchanges ?? []).filter((pair) => actorIds.has(pair.actorAId) || actorIds.has(pair.actorBId)),
-        recentExchanges: (rawIr.recentExchanges ?? []).filter(
-          (exchange) => actorIds.has(exchange.fromActorId) || actorIds.has(exchange.toActorId),
-        ),
-        decisions: rawIr.decisions.filter((decision) => decision.factoryId === undefined || decision.factoryId === scope),
-        memories: rawIr.memories.filter(
-          (memory) => memory.factoryId === undefined || memory.factoryId === scope,
-        ),
-      };
-    })();
+    return scope === null ? rawIr : scopeSceneIr(rawIr, scope);
+  };
+
+  const canvasIr = (): FactorySceneIR => {
+    const ir = scopedSceneIr();
     const pending = pendingL2Cards();
     const sceneById = new Map(l2SceneDecisions().map((decision) => [decision.id, decision] as const));
     const decisions: SceneDecisionIR[] = pending.map((card) => {
@@ -1854,7 +1884,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     for (const item of base) {
       if (item.at > latestAt) latestAt = item.at;
     }
-    const ir = sceneIr();
+    const ir = scopedSceneIr();
     const pendingExperience = ir.memories.reduce((sum, memory) => sum + memory.pendingCount, 0);
     return [
       ...base,
@@ -3755,7 +3785,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     void performHandBack(actorId);
   };
 
-  const attentionSummary = () => sceneAttentionSummary(sceneIr());
+  const attentionSummary = () => sceneAttentionSummary(scopedSceneIr());
 
   const handleAttentionLocate = (): void => {
     activeView.set("canvas");
@@ -3924,13 +3954,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             {attentionLocateLabel(summary.count)}
           </Text>
         </Button>
-        {summary.drillTargetId !== null ? (
+        {summary.drillTargetId !== null && subCanvasActorId() === null ? (
           <Button
             testID="attention-drill"
             onPress={handleAttentionDrill}
-            class={`min-h-7 shrink-0 items-center justify-center rounded-(--radius-full) border border-edge-strong bg-surface px-2.5 py-0.5 ${FOCUS_RING}`}
+            class={`min-h-7 shrink-0 flex-row items-center justify-center rounded-(--radius-full) border border-edge-strong bg-surface px-2.5 py-0.5 ${FOCUS_RING}`}
           >
-            <Text class="text-(length:--text-label) font-semibold text-accent">深入子画布 ↗</Text>
+            <Text class="text-(length:--text-label) font-semibold text-accent">深入子画布 </Text>
+            <DecorativeGlyph glyph="↗" class="text-(length:--text-label) font-semibold text-accent" />
           </Button>
         ) : null}
       </>
@@ -3953,7 +3984,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       detailMode={detailMode()}
       focusComposerSeq={focusComposerSeq()}
       timeline={assistantTimeline()}
-      aliasCandidates={aliasCandidatesFromScene(sceneIr())}
+      aliasCandidates={aliasCandidatesFromScene(scopedSceneIr())}
       routeNotice={routeNotice() ?? undefined}
       onRename={renameAssistant}
       onOpenSettings={() => {
@@ -3977,6 +4008,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   );
 
   const memoryMinds = () => Object.values(mindsByFactory());
+  const scopedMemoryMinds = () => {
+    const scope = scopeFactoryId();
+    const minds = memoryMinds();
+    return scope === null ? minds : minds.filter((mind) => mind.factoryId === scope);
+  };
   const mindScopeLabel = (mind: MindcoreNodeSnapshot): string => {
     if (mind.factoryId === "hub") return detailMode() ? mind.label : "全局规则";
     const factoryName =
@@ -4182,8 +4218,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           mode={drawerMode() === "memory" ? "mind" : inspectorMode()}
           activeTab={drawerTab()}
           pair={selectedExchangePair()}
-          exchanges={sceneIr().recentExchanges}
-          actors={sceneIr().actors}
+          exchanges={scopedSceneIr().recentExchanges}
+          actors={scopedSceneIr().actors}
           contextActorId={selectedExchangePair() !== null ? (drawerContextActorId() ?? undefined) : undefined}
           hcLabelSyncEnabled={hcLabelSyncEnabled()}
           onChangeHcLabelSync={(enabled) => hcLabelSyncEnabled.set(enabled)}
@@ -4523,7 +4559,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     <Text style={{ numberOfLines: 1 }} class="text-(length:--text-label) font-semibold text-ink">
                       {projectScopeLabel()}
                     </Text>
-                    <Text class="text-(length:--text-label) text-ink-faint">▾</Text>
+                    <DecorativeGlyph glyph="▾" class="text-(length:--text-label) text-ink-faint" />
                   </Button>
                   {projectMenuOpen() ? (
                     <View
@@ -4576,7 +4612,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     >
                       <View class="h-1.5 w-1.5 rounded-(--radius-full) bg-accent" />
                       <Text class="text-(length:--text-label) text-ink-dim">
-                        {`${sceneIr().machines.length} 台设备 · ${sceneIr().actors.filter((actor) => actor.state === "working").length} 项进行`}
+                        {`${scopedSceneIr().machines.length} 台设备 · ${scopedSceneIr().actors.filter((actor) => actor.state === "working").length} 项进行`}
                       </Text>
                     </View>
                   </>
@@ -4718,7 +4754,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             <WorkbenchRail
               active={activeView()}
               pendingDecisionCount={pendingL2Cards().length}
-              pendingMemoryCount={memoryMinds().reduce(
+              pendingMemoryCount={scopedMemoryMinds().reduce(
                 (sum, mind) => sum + mind.candidates.filter((cand) => cand.status === "pending").length,
                 0,
               )}
@@ -4752,7 +4788,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             class="h-[27px] shrink-0 flex-row items-center justify-between gap-2 border-t border-edge bg-chrome-bg px-3"
           >
             <View class="min-w-0 flex-1 flex-row items-center gap-2.5">
-              {sceneIr().machines.map((machine) => (
+              {scopedSceneIr().machines.map((machine) => (
                 <View testID={`statusbar-machine-${machine.id}`} class="flex-row items-center gap-1">
                   <View
                     class={`h-1.5 w-1.5 rounded-(--radius-full) ${
@@ -4772,7 +4808,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             <View class="shrink-0 flex-row items-center gap-2">
               <Text testID="statusbar-quiet" class="text-(length:--text-label) text-ink-faint">
                 {detailMode()
-                  ? `值守中 · 静默 ${sceneIr().summary.filteredNoiseCount} 条`
+                  ? `值守中 · 静默 ${scopedSceneIr().summary.filteredNoiseCount} 条`
                   : "值守中"}
               </Text>
             </View>
@@ -4795,7 +4831,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               onPress={() => petPopoverOpen.set(false)}
               class={`h-6 w-6 items-center justify-center rounded-(--radius-sm) ${FOCUS_RING}`}
             >
-              <Text class="text-(length:--text-copy) text-ink-dim">×</Text>
+              <DecorativeGlyph glyph="×" class="text-(length:--text-copy) text-ink-dim" />
             </Button>
           </View>
           <View class="flex-row items-center gap-3 rounded-(--radius-sm) border border-edge bg-code-bg p-2">

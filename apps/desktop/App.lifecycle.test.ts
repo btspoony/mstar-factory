@@ -234,7 +234,10 @@ async function applyEngineThroughSwitcher(app: OpenedApp, entry: string): Promis
   await app.waitUntil(() => !app.shows("id:hub-connecting") && app.shows("id:foreman-console"), {
     timeout: 15000,
   });
-  await app.press("id:console-settings");
+  await app.press("id:rail-item-settings");
+  if (!app.shows("id:settings-change-engine") && app.shows("id:detail-mode-toggle")) {
+    await app.press("id:detail-mode-toggle");
+  }
   await app.waitUntil(() => app.shows("id:settings-change-engine"), { timeout: 15000 });
   await app.press("id:settings-change-engine");
   await app.waitUntil(() => app.shows(`id:engine-switcher-row-${entry}`), { timeout: 15000 });
@@ -327,9 +330,12 @@ test("onSelectModel awaits savePreferences, persists the model with syncHcLabels
     syncHcLabels: false,
     model: { provider: "openai", modelId: "gpt-5.2-mini" },
   });
-  await app.press("id:console-settings");
-  await app.waitUntil(() => app.shows("id:settings-model-card"), { timeout: 15000 });
-  expect(app.texts("id:settings-model-card").join("\n")).toContain("Claude Code · gpt-5.2-mini");
+  await app.press("id:rail-item-settings");
+  if (!app.shows("id:settings-model-summary") && app.shows("id:detail-mode-toggle")) {
+    await app.press("id:detail-mode-toggle");
+  }
+  await app.waitUntil(() => app.shows("id:settings-model-summary"), { timeout: 15000 });
+  expect(app.texts("id:settings-model-summary").join("\n")).toContain("Claude Code · gpt-5.2-mini");
   expect(app.shows("id:preference-error")).toBe(false);
 });
 
@@ -450,7 +456,10 @@ test("a failed switcher write keeps the switcher open with a Chinese error and r
   await app.waitUntil(() => !app.shows("id:hub-connecting") && app.shows("id:foreman-console"), {
     timeout: 15000,
   });
-  await app.press("id:console-settings");
+  await app.press("id:rail-item-settings");
+  if (!app.shows("id:settings-change-engine") && app.shows("id:detail-mode-toggle")) {
+    await app.press("id:detail-mode-toggle");
+  }
   await app.waitUntil(() => app.shows("id:settings-change-engine"), { timeout: 15000 });
   await app.press("id:settings-change-engine");
   await app.waitUntil(() => app.shows("id:engine-switcher-row-codex"), { timeout: 15000 });
@@ -532,7 +541,7 @@ test("a failing new engine shows its own alert after apply without lingering old
   await applyEngineThroughSwitcher(app, "claude");
   expect(app.shows("id:engine-alert")).toBe(false);
   await app.waitUntil(() => app.shows("id:engine-alert"), { timeout: 10000 });
-  await app.press("id:settings-back");
+  await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:v3-topbar"), { timeout: 10000 });
   if (!app.texts("id:engine-alert").join("").includes("Claude Code") && app.shows("id:detail-mode-toggle")) {
     await app.press("id:detail-mode-toggle");
