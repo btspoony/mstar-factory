@@ -204,22 +204,18 @@ test("acknowledging a new turn drops the previous turn's selection and refusal",
     expect(captureDecision(acknowledged, "a").failure).toBe("no-selection");
   };
 
-  // A prior turn that was selected but not sent must not answer the new one.
   acknowledgedFresh(advance(selectDecisionOption(base(), "a", "core")));
 
-  // A prior turn that was resolved must not resurrect its choice either.
   const pending = pendingAnswer();
   const resolved = applyDecisionReceipt(pending, decisionReceipt(pendingAttempt(pending))).state;
   acknowledgedFresh(advance(resolved));
 
-  // A prior turn that was refused must not revive its refusal or choice.
   const refused = applyDecisionReceipt(
     pending,
     decisionReceipt(pendingAttempt(pending), { kind: "refused", reason: "BUSY" }),
   ).state;
   acknowledgedFresh(advance(refused));
 
-  // A same-turn acknowledgment keeps the refusal notice as before.
   expect(decisionStage(acknowledgeDecision(refused, "a"), "a")).toBe("refused");
 });
 
@@ -238,7 +234,6 @@ test("a refused answer keeps the explicit choice without an automatic retry", ()
   });
   expect(needsAttention(refused.state, "a")).toBe(true);
 
-  // Only a new explicit confirmation dispatches again.
   const manual = captureDecision(refused.state, "a");
   expect(manual.command).toMatchObject({ kind: "decision", optionId: "core" });
 });
@@ -374,7 +369,6 @@ test("the decision stage belongs to the current decision turn", () => {
   expect(decisionStage(nextAcknowledged, "a")).toBe("open");
   expect(isAcknowledged(nextAcknowledged, "a")).toBe(false);
 
-  // The previous turn's selection is not an explicit choice for the new one.
   const selectedOld = selectDecisionOption(base(), "a", "core");
   const movedOn = advance(selectedOld);
   expect(selectedOptionId(movedOn, "a")).toBeNull();
@@ -382,7 +376,6 @@ test("the decision stage belongs to the current decision turn", () => {
 });
 
 test("a turn change voids the old answer state and receipts before the first interaction", () => {
-  // A resolved turn: the first selection starts the next turn open, not resolved.
   const pendingBeforeResolve = pendingAnswer();
   const resolved = applyDecisionReceipt(
     pendingBeforeResolve,
@@ -397,14 +390,11 @@ test("a turn change voids the old answer state and receipts before the first int
   expect(capturedNext.command).toMatchObject({ decisionId: "d3", turnId: "t3", optionId: "core" });
   expect(decisionStage(capturedNext.state, "a")).toBe("answered");
 
-  // The first acknowledgment also starts the next turn clean.
   const acknowledgedNext = acknowledgeDecision(afterResolved, "a");
   expect(decisionStage(acknowledgedNext, "a")).toBe("acknowledged");
   expect(isAcknowledged(acknowledgedNext, "a")).toBe(true);
   expect(resolvedOptionId(acknowledgedNext, "a")).toBeNull();
 
-  // A pending turn the model moved past: its late receipt is stale untouched, and
-  // the first selection still belongs to the new turn.
   const pendingOld = pendingAnswer();
   const oldReceipt = decisionReceipt(pendingAttempt(pendingOld));
   const afterPending = advance(pendingOld);

@@ -269,14 +269,12 @@ test("a deferred preparation keeps the update and the Hub running; retrying afte
   expect(control.state().updateVersion).toBe("0.2.0");
   expect(control.state().code).toBe("HUB_ACTIVE_WORK");
   expect(calls.find((call) => call.method === "prepareUpdate")?.args).toEqual(["0.2.0", null, 1]);
-  // Deferred never drained the Hub, began an install or ran one.
   const methods = calls.map((call) => call.method);
   expect(methods).not.toContain("beginInstall");
   expect(updater.calls).not.toContain("installAndRestart");
   expect(order).toEqual(["prepareUpdate"]);
   expect(resumed).toBe(0);
 
-  // The Hub drains: the same controller retries the same downloaded update.
   active = 0;
   await control.restart();
   expect(control.state().status).toBe("verifying");
@@ -289,7 +287,6 @@ test("a deferred preparation keeps the update and the Hub running; retrying afte
     ["0.2.0", null, 1],
     ["0.2.0", null, 0],
   ]);
-  // The deferred prepare left the Hub untouched; the prepared one drains before beginInstall.
   expect(order).toEqual(["prepareUpdate", "prepareUpdate", "drain", "beginInstall"]);
   expect(resumed).toBe(0);
 });
@@ -398,7 +395,6 @@ test("check during the native withdrawal is a no-op and cannot discard its resul
 });
 
 test("check is a no-op while a recovery is unresolved", async () => {
-  // settle recovery: the health write is refused.
   const { control } = await mountedControl({
     native: {
       completeUpdate: () =>
@@ -412,7 +408,6 @@ test("check is a no-op while a recovery is unresolved", async () => {
   expect(control.state().code).toBe(settleCode);
   expect(control.state().recovery).toBe("settle");
 
-  // cancel recovery: the withdrawal is refused beside the install error.
   const { control: control2 } = await readyControl({
     failInstall: INSTALL_FAILED,
     native: {
@@ -488,7 +483,6 @@ test("check during a restart is a no-op and the attempt is still withdrawn on in
 });
 
 test("a refused or rejected withdrawal is surfaced with a cancel-recovery retry", async () => {
-  // Refused: the native module answers a named refusal.
   let cancelMode: "refuse" | "ok" = "refuse";
   const { control, calls } = await readyControl({
     failInstall: INSTALL_FAILED,
@@ -513,7 +507,6 @@ test("a refused or rejected withdrawal is surfaced with a cancel-recovery retry"
   expect(control.state().recoveryCode).toBe("WITHDRAW_REFUSED");
   expect(control.state().recoveryReason).toBe("the helper is wedged");
 
-  // The retry withdraws the attempt and returns to the retained update.
   cancelMode = "ok";
   await control.withdraw();
   expect(control.state().status).toBe("ready");
@@ -521,7 +514,6 @@ test("a refused or rejected withdrawal is surfaced with a cancel-recovery retry"
   expect(control.state().recovery).toBeNull();
   expect(calls.filter((call) => call.method === "cancelUpdate")).toHaveLength(2);
 
-  // Rejected: the native call itself throws, twice — the recovery stays.
   const { control: control2 } = await readyControl({
     failInstall: INSTALL_FAILED,
     native: {
@@ -579,7 +571,6 @@ test("mount settles a pending attempt left by an ungraceful quit; a refusal to s
 });
 
 test("a mount read failure still settles, and settlement is retryable", async () => {
-  // The release lock cannot be read, but the health write is still attempted.
   const { control, calls } = await mountedControl({
     native: {
       releaseLock: () => Promise.reject({ code: "LOCK_READ_FAILED", message: "lock file unreadable" }),
@@ -671,9 +662,7 @@ test("an interrupted install on relaunch offers the withdrawal, not an endless s
   expect(control.state().recoveryReason).toBeNull();
   await control.withdraw();
   expect(control.state().recovery).toBeNull();
-  // A fresh launch holds no downloaded update to restart into.
   expect(control.state().status).toBe("idle");
-  // With the attempt withdrawn, the check is no longer blocked by the failed settle.
   await control.check();
   expect(control.state().status).toBe("idle");
 

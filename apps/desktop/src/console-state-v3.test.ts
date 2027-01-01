@@ -325,7 +325,6 @@ test("projectL2Cards excludes global alarms, retains resolved session cards with
   expect(initial[0]?.selectedOptionId).toBeNull();
   expect(initial[1]?.selectedOptionId).toBeNull();
 
-  // Unknown selection ids are ignored instead of falling back to a default option.
   const invalidSelection = projectL2Cards(alarms, { "a-open": "nonexistent" });
   expect(invalidSelection[1]?.selectedOptionId).toBeNull();
 
@@ -660,7 +659,6 @@ test("WorkTemplatesUiPort maps 1:1 to V2 CANONICAL_LEAF_ROLES, validates engines
     initialTemplates: initial,
   });
 
-  // Invalid engine is rejected by V2 validateTemplateEngines without writing to disk.
   const invalidSave = await ports.templates.save({
     ...initial,
     roleCards: initial.roleCards.map((card) =>
@@ -670,7 +668,6 @@ test("WorkTemplatesUiPort maps 1:1 to V2 CANONICAL_LEAF_ROLES, validates engines
   expect(invalidSave).toMatchObject({ ok: false, persisted: false });
   expect(memory.renames).toHaveLength(0);
 
-  // Valid template writes atomically via temp file + rename and round-trips through load().
   const validSave = await ports.templates.save(overridden);
   expect(validSave).toMatchObject({ ok: true, connected: true, persisted: true });
   expect(memory.renames).toHaveLength(1);

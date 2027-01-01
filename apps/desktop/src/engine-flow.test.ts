@@ -164,13 +164,11 @@ test("selecting another engine detaches and disposes the old journey before it s
   expect(local.made[0].calls.start).toBe(1);
   expect(flow.state().engine.id).toBe("local");
   expect(flow.state().engine.optionLabel).toBe("Local Runtime");
-  // A different engine's arbitrary ordered rows render unchanged; nothing requires Node or DSH.
   expect(flow.state().rows.map((item) => [item.id, item.label])).toEqual([
     ["runtime", "runtime"],
     ["auth", "auth"],
   ]);
 
-  // A stale notification and a stale action from the replaced journey change nothing.
   const scene = flow.state().scene;
   staleRows.set({ scene: "stale" });
   expect(flow.state().scene).toBe(scene);

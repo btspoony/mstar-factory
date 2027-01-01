@@ -292,8 +292,6 @@ test("sceneAttentionSummary and aliasCandidatesFromScene follow Level 0 semantic
   };
 
   const summary = sceneAttentionSummary(withIdentity);
-  // n-orche owns an attention child (n-pm waiting_decision), t-ext-2 is taking_over,
-  // and the global alarm decision is not attached to any attention Foreman.
   expect(summary.count).toBe(3);
   expect(summary.foremanIds).toEqual(["n-orche", "external:local-mini:t-ext-2"]);
   expect(summary.drillTargetId).toBe("n-orche");

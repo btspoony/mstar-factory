@@ -342,7 +342,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
 
-  // 1) Explicit valid deeplinkPath wins directly.
   await ports.mstarView.open({
     factoryId: "f-iso",
     nodeId: "n1",
@@ -354,7 +353,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
     repoHandle: "repo_iso",
   });
 
-  // 2a) Invalid explicit deeplinkPath is rejected; hub.resolveMstarDeeplink supplies path/file/repoHandle.
   resolverResult = {
     deeplinkPath: "/p/iterations/001/direction",
     file: "direction.md",
@@ -371,7 +369,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
     repoHandle: "repo_from_resolver",
   });
 
-  // 2b) Resolver miss refreshes empty isolated snapshot once and matches review.bundles.
   resolverResult = null;
   await ports.mstarView.open({ factoryId: "f-iso", nodeId: "n1" });
   expect(refreshCalls).toBe(1);
@@ -380,7 +377,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
     file: "summary.md",
   });
 
-  // 3) Empty snapshot derives /p/<root>/<relPath> from exact bundleId.
   snapshot = { review: { bundles: [] } };
   await ports.mstarView.open({
     factoryId: "f-iso",
@@ -389,7 +385,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
   });
   expect(isolatedCalls.at(-1)).toEqual({ deeplinkPath: "/p/evidence/check/pass" });
 
-  // 4) Unmatched bundleId & unsafe deeplinkPath safely fall back to "/".
   await ports.mstarView.open({
     factoryId: "f-iso",
     nodeId: "n1",
@@ -398,7 +393,6 @@ test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated brid
   });
   expect(isolatedCalls.at(-1)).toEqual({ deeplinkPath: "/" });
 
-  // Shared bridge was never used for isolated factory.
   expect(sharedCalls).toHaveLength(0);
   expect(bridgeLookups[0]).toEqual({ factoryId: "f-iso", repoHandle: "repo_iso" });
   expect(bridgeLookups[1]).toEqual({ factoryId: "f-iso", repoHandle: "repo_from_resolver" });
@@ -431,7 +425,6 @@ test("mstarView.recordDecision omits option for lock actions, forwards supersede
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
 
-  // kind: "lock" omits option and forwards supersedes.
   const lockRes = await ports.mstarView.recordDecision({
     factoryId: "f-iso",
     nodeId: "n1",
@@ -458,7 +451,6 @@ test("mstarView.recordDecision omits option for lock actions, forwards supersede
     source: "owner_click",
   });
 
-  // request-revision also omits option even without kind: "lock".
   await ports.mstarView.recordDecision({
     factoryId: "f-iso",
     nodeId: "n1",
@@ -473,7 +465,6 @@ test("mstarView.recordDecision omits option for lock actions, forwards supersede
   expect("option" in isolatedCalls[1]!).toBe(false);
   expect("supersedes" in isolatedCalls[1]!).toBe(false);
 
-  // Regular decision preserves option.
   await ports.mstarView.recordDecision({
     factoryId: "f-iso",
     nodeId: "n1",

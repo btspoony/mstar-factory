@@ -3465,7 +3465,6 @@ test("0.6E soft watermark triggers non-blocking background compaction capped to 
   expect(saved.bytes).toBeLessThanOrEqual(HANDOFF_MAX_BYTES);
   expect(saved.headerText).toContain("HEADER-MARKER");
 
-  // Rotate to a fresh episode and confirm the compacted header is injected into its baseline.
   await hub.drain();
   await hub.resume();
   expect((await hub.sendMessage(FACTORY, "follow-up")).status).toBe("admitted");
@@ -3529,7 +3528,6 @@ test("dispose drains scheduler and compactor and closes hubMind and cached facto
   });
   expect(hub.hubMind()).toBe(hubMind);
   expect(hub.factoryMind(FACTORY)).toBe(factoryMind);
-  // Second lookup reuses cached handle.
   expect(hub.factoryMind(FACTORY)).toBe(factoryMind);
 
   const scheduled = hub.scheduler.schedule(FACTORY, async () => {
@@ -3778,7 +3776,6 @@ test("default attentionGate persists worker exit and L2 cards durably to hub_inb
   ];
   await hub.listWorkers({ factoryId: FACTORY });
 
-  // B4: listWorkers flushes worker.exited immediately into hub_inbox.
   const exitRowsImmediately = listInboxEvents(db, { factoryId: FACTORY });
   const exitRow = exitRowsImmediately.find((row) => row.eventType === "worker.exited");
   expect(exitRow).toBeDefined();
@@ -3874,7 +3871,6 @@ test("dispose flushes pending attentionGate events before closing db and listWor
       reclaimStatus: "reclaimed",
     });
 
-    // Queue an unflushed L1 event and verify dispose() persists it before closing db.
     hub.attentionGate.ingest({
       sessionKey: FACTORY,
       factoryId: FACTORY,
@@ -4091,7 +4087,6 @@ test("hub chief intent-only reply stores the natural fallback without Mindcore c
   expect(listed).toEqual(snapshot!.entries);
   expect(listed.map((entry) => entry.sequence)).toEqual([1, 2]);
   expect(captured).toEqual([]);
-  // Plain small talk never enters pending candidates; explicit "记住" does.
   expect((await hub.sendChiefMessage("今天天气不错")).status).toBe("admitted");
   const smallTalk = await chiefConversationWith(hub, 4);
   expect(smallTalk!.entries.map((entry) => entry.role)).toEqual([
@@ -6076,7 +6071,6 @@ test("default Mindcore wiring saves existing profiles and closes the client when
     },
   });
   await hub.whenReady();
-  // A saved profile is not rewritten on open; no `saveProfile` on an existing Mind.
   expect(existingCalls.map((call) => call.method)).toEqual(["listMinds", "openMind"]);
   expect(hub.hubMind()).not.toBeNull();
   await hub.dispose();
@@ -7389,7 +7383,6 @@ test("scene noise count counts each suppression once and foreground L0 projects 
         (row) => row.status === "done" && row.eventType === "task.completed",
       ),
     );
-    // Second identical L1 inside cooldown is suppressed; a fresh L1 queues the next flush.
     gate.ingest({
       sessionKey: FACTORY,
       factoryId: FACTORY,
@@ -7424,7 +7417,6 @@ test("scene noise count counts each suppression once and foreground L0 projects 
     expect(noiseEvents()[0]).toMatchObject({ count: 1 });
     expect((await hub.getSceneSnapshot()).summary.filteredNoiseCount).toBe(1);
 
-    // A foreground L0 projection is ordinary progress, not filtered noise.
     gate.ingest({
       sessionKey: FACTORY,
       factoryId: FACTORY,
@@ -8258,7 +8250,6 @@ test("rename after adoption keeps stored alias and routes while unadopted rename
     expect((await hub.adoptExternalActor?.({ address: "t1", alias: "alpha" }))?.ok).toBe(true);
     expect((await hub.upsertActorIdentity?.({ address: "t2", alias: "ro", adoptionMode: "readonly_external" }))?.ok).toBe(true);
     expect(fake.calls.filter((call) => call.method === "setHcTerminalLabels")).toHaveLength(1);
-    // Live label/name changes after adoption; the stored alias and adoption mode stay authoritative.
     liveLabel = "gamma";
     liveName = "gamma";
 
@@ -8869,7 +8860,6 @@ test("acknowledgeDecision reconciles outbox and alarm ledgers, writes mstar view
     const row = shared.connection.prepare("SELECT status FROM hub_outbox WHERE card_id = ?").get("card-1") as { status: string };
     expect(row.status).toBe("acknowledged");
 
-    // Retry after ledger settlement keeps acknowledged true and re-attempts delivery only.
     expect(await hub.acknowledgeDecision?.({ decisionId: "card-1", optionId: "approve", source: "outbox" })).toMatchObject({
       ok: true,
       acknowledged: true,
@@ -9096,13 +9086,11 @@ test("getSceneSnapshot decisions carries outbox key/revision/actorId and mstar_v
     });
     expect(view?.options).toEqual([{ id: "approve", label: "Approve" }]);
 
-    // W2 projectUnifiedL2Cards-compatible fields feed the unified card list.
     const unified = view === undefined ? [] : [view];
     expect(unified[0]?.source).toBe("mstar_view");
     expect(unified[0]?.key).toBe("approve");
     expect(unified[0]?.revision).toBe(2);
 
-    // mstar_view acknowledge uses the exact factory bridge and matching key/revision.
     const acked = await hub.acknowledgeDecision?.({
       decisionId: "view::approve",
       optionId: "approve",
@@ -9236,7 +9224,6 @@ test("acknowledgeDecision blocks TAKING_OVER, unclaimed and readonly targets wit
     });
     expect(readonly).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "UNADOPTED_EXTERNAL" });
 
-    // Retryable send failure keeps the ledger ack and reports honest code.
     const failing = fakeFactoryExec({
       listAllHcTerminals: async () =>
         liveTerminals([{ address: "t4", name: "gamma", state: "live", status: "idle" }]),
@@ -9453,7 +9440,6 @@ test("refreshProjectHarnessState refreshes + watches bridges, projects snapshot 
       updatedAtMs: 9_000,
       source: "snapshot",
     });
-    // A second refresh reuses the same bridge and does not duplicate the watch.
     const startsBefore = watchStarts.length;
     await hub.refreshProjectHarnessState?.(beta!.id);
     expect(watchStarts.length).toBe(startsBefore);
@@ -9527,7 +9513,6 @@ test("hub watch drain pump updates harnessSummary from watched events without a 
     const before = (await hub.getSceneSnapshot?.())?.factories.find((f) => f.id === alpha!.id)?.harnessSummary;
     expect(before).toMatchObject({ activeWorkflows: 1, source: "snapshot" });
 
-    // Simulate a .mstar change picked up by the watch queue while the bridge snapshot updates.
     workflowCount = 2;
     await secondSnapshot.promise;
     await settle();
@@ -9591,12 +9576,10 @@ test("chief prompt redacts secret-shaped memory and history and enforces one tot
   expect(prompt).toContain("KEEP-MEMORY-MARKER");
   expect(prompt).not.toContain("supersecretvalue123");
   expect(prompt).not.toContain("sk-abcdefghijklmnop1234567890");
-  // History entry from the first turn is redacted too.
   expect((await hub.sendChiefMessage("记住：第二轮")).status).toBe("admitted");
   await chiefConversationWith(hub, 4);
   const second = brain.prompts()[1] ?? "";
   expect(second).not.toContain("historysecret999");
-  // Oversized input/memory is truncated honestly rather than unbounded.
   const huge = "记住：" + "x".repeat(20_000);
   expect((await hub.sendChiefMessage(huge)).status).toBe("admitted");
   await chiefConversationWith(hub, 6);
@@ -9878,7 +9861,6 @@ test("mstar view decide is idempotent for a duplicate owner click and acknowledg
     await hub.refreshProjectHarnessState?.(alpha!.id);
     await hub.refreshProjectHarnessState?.(beta!.id);
 
-    // W2 recordDecision calls bridge.decide first; acknowledgeDecision repeats the identical request.
     const alphaBridge = await hub.acknowledgeDecision?.({
       decisionId: "view::alpha",
       optionId: "yes",
@@ -9889,7 +9871,6 @@ test("mstar view decide is idempotent for a duplicate owner click and acknowledg
     expect(decideCalls[0]?.repoHandle).toBe("repo_aaaaaaaaaaaaaaaa");
     expect(decideCalls[0]?.bundle).toBe("bundle-alpha-1");
 
-    // Duplicate identical call returns ok idempotently without a second CLI call.
     const repeat = await hub.acknowledgeDecision?.({
       decisionId: "view::alpha",
       optionId: "yes",
@@ -9898,7 +9879,6 @@ test("mstar view decide is idempotent for a duplicate owner click and acknowledg
     expect(repeat).toMatchObject({ ok: true, acknowledged: true });
     expect(decideCalls).toHaveLength(1);
 
-    // Beta decision routes to beta's repo, never alpha's bridge.
     const betaDecision = await hub.acknowledgeDecision?.({
       decisionId: "view::beta",
       optionId: "yes",
@@ -9910,7 +9890,6 @@ test("mstar view decide is idempotent for a duplicate owner click and acknowledg
     expect(decideCalls[1]?.bundle).toBe("bundle-beta-1");
     await hub.dispose();
 
-    // View decide failure is surfaced structurally instead of "already delivered".
     const { db: db2 } = memoryDb();
     const shared2: LeaseDb = { path: db2.path, connection: db2.connection, close: () => {} };
     try {
@@ -9936,7 +9915,6 @@ test("mstar view decide is idempotent for a duplicate owner click and acknowledg
       db2.close();
     }
 
-    // mstarView: null disables all bridge construction and refuses mstar_view decisions honestly.
     const { db: db3 } = memoryDb();
     try {
       const hub3 = await mountedHubOn(db3, {
@@ -10268,7 +10246,6 @@ test("multi-repo factory aggregates harness summaries, routes mstar_view decisio
       repoHandle: "repo_bbbbbbbbbbbbbbbb",
     });
 
-    // lock decision omits `option` and routes to repo-a.
     expect(
       await hub.acknowledgeDecision?.({
         decisionId: "dec-lock-a",
@@ -10280,7 +10257,6 @@ test("multi-repo factory aggregates harness summaries, routes mstar_view decisio
     expect(decideCalls[0]?.action).toBe("lock-direction");
     expect("option" in decideCalls[0]!).toBe(false);
 
-    // choice decision sends action="select", option="opt-b", supersedes="dec-prev-99" to repo-b.
     expect(
       await hub.acknowledgeDecision?.({
         decisionId: "dec-choice-b",
@@ -10382,7 +10358,6 @@ test("I-000427: outbox card calls bridge.decide before sendToAlias, preserves ex
     expect(sendCalls).toBe(0);
     expect(callOrder).toEqual(["view"]);
 
-    // Attempt 2: view succeeds, send fails -> viewSettled becomes true, deliveredToOrche stays false.
     failView = false;
     failSend = true;
     const a2 = await hub.acknowledgeDecision?.({
@@ -10400,7 +10375,6 @@ test("I-000427: outbox card calls bridge.decide before sendToAlias, preserves ex
     expect(sendCalls).toBe(1);
     expect(callOrder).toEqual(["view", "view", "send"]);
 
-    // Attempt 3: retry skips already-settled view decide and only retries sendToAlias.
     failSend = false;
     const a3 = await hub.acknowledgeDecision?.({
       decisionId: "card-427",
@@ -10452,7 +10426,6 @@ test("takingOverKeys persist across hub restart and suppress auto-send and label
     await hub1.setTakingOver?.("t1", true);
     await hub1.dispose();
 
-    // Restart Hub on the same SQLite DB -> TAKING_OVER must remain active.
     const hub2 = await mountedHubOn(shared, {
       factoryExec: fake.port,
       hubMind: null,
@@ -10466,7 +10439,6 @@ test("takingOverKeys persist across hub restart and suppress auto-send and label
     expect((await hub2.upsertActorIdentity?.({ address: "t1", alias: "alpha", duty: "updated" }))?.ok).toBe(true);
     expect(labelCalls).toBe(1);
 
-    // Clearing TAKING_OVER removes persisted keys across a subsequent restart.
     await hub2.setTakingOver?.("t1", false);
     await hub2.dispose();
 
@@ -10541,7 +10513,6 @@ test("dispatchIntent preserves Herdr .md template at index 0 and honors explicit
     readinessWait: async () => {},
   });
 
-  // Without context.templateName, templates[0] (the Herdr .md template) is NOT filtered out.
   expect(
     await hub.dispatchIntent(
       FACTORY,
@@ -10552,7 +10523,6 @@ test("dispatchIntent preserves Herdr .md template at index 0 and honors explicit
   const firstSpec = fake.calls.filter((call) => call.method === "runSession")[0]?.args[0] as RunSessionRequest;
   expect(firstSpec.templateName).toBe("mstar-foreman.md");
 
-  // With explicit context.templateName matching id, the plain template is chosen.
   expect(
     await hub.dispatchIntent(
       FACTORY,
@@ -10604,7 +10574,6 @@ test("dispatchIntent matches a unique bound repo from intent.task and reports ho
   await hub.attachRepo("/fixture/alpha-web", factory!.id);
   await hub.attachRepo("/fixture/beta-api", factory!.id);
 
-  // Unique match by displayName succeeds without explicit repoHandle.
   const matched = await hub.dispatchIntent(
     factory!.id,
     { factoryId: factory!.id, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "codex" },
@@ -10616,7 +10585,6 @@ test("dispatchIntent matches a unique bound repo from intent.task and reports ho
   };
   expect(createCall.repoHandle).toBe("repo_alpha-web");
 
-  // Ambiguous task naming no repo fails with honest Chinese guidance listing mounted repo names.
   const ambiguous = await hub.dispatchIntent(
     factory!.id,
     { factoryId: factory!.id, orderId: "o2", cellId: "c2", attemptNo: 1, dispatchId: "o2/c2/1", workerProfile: "codex" },
@@ -10690,7 +10658,6 @@ test("recoverTrackedDispatches tries subsequent mounted repos when the first ope
 });
 
 test("non-whitelist engine falls back to WorkTemplate foreman/Herdr template or reports honest WORKER_PROFILE_UNSUPPORTED", async () => {
-  // Case 1: chief dispatch with intentContext returning null and NO templates reports WORKER_PROFILE_UNSUPPORTED + Chinese message.
   {
     const { db } = memoryDb();
     const fake = fakeFactoryExec();
@@ -10723,7 +10690,6 @@ test("non-whitelist engine falls back to WorkTemplate foreman/Herdr template or 
     await hub.dispose();
   }
 
-  // Case 2: chief dispatch + launchFactoryOrche fall back to a saved WorkTemplate with a valid foreman engine.
   {
     const { db } = memoryDb();
     const fake = fakeFactoryExec();
@@ -10815,20 +10781,17 @@ test("ensureChiefSession forwards model and setChiefModel switches in place, fal
     resolveChiefModel: () => currentModel,
   });
 
-  // First turn opens with initial model from resolveChiefModel.
   expect((await hub.sendChiefMessage("first")).status).toBe("admitted");
   await chiefConversationWith(hub, 2);
   expect(openRequests).toHaveLength(1);
   expect(openRequests[0]?.model).toEqual({ provider: "anthropic", modelId: "claude-a" });
 
-  // Idle switch via supported setModel updates in place without closing or reopening.
   currentModel = { provider: "anthropic", modelId: "claude-b" };
   expect(await hub.setChiefModel(currentModel)).toBe(true);
   expect(setModelCalls).toEqual([{ provider: "anthropic", modelId: "claude-b" }]);
   expect(closeCount).toBe(0);
   expect(openRequests).toHaveLength(1);
 
-  // Failed setModel closes and forces reopen on next turn.
   nextSetModelResult = { ok: false, code: "UNSUPPORTED", message: "unsupported" };
   currentModel = { provider: "openai", modelId: "gpt-5" };
   expect(await hub.setChiefModel(currentModel)).toBe(true);
@@ -10838,7 +10801,6 @@ test("ensureChiefSession forwards model and setChiefModel switches in place, fal
   expect(openRequests).toHaveLength(2);
   expect(openRequests[1]?.model).toEqual({ provider: "openai", modelId: "gpt-5" });
 
-  // Busy turn defers switching until idle.
   holdNextTurn = true;
   expect((await hub.sendChiefMessage("third-busy")).status).toBe("admitted");
   await waitFor(() => releaseTurn !== null);
@@ -10848,13 +10810,11 @@ test("ensureChiefSession forwards model and setChiefModel switches in place, fal
   releaseTurn!();
   await chiefConversationWith(hub, 6);
 
-  // Next idle turn opens/switches with the deferred model.
   nextSetModelResult = { ok: true, value: undefined };
   expect((await hub.sendChiefMessage("fourth-after-defer")).status).toBe("admitted");
   await chiefConversationWith(hub, 8);
   expect(setModelCalls[setModelCalls.length - 1]).toEqual({ provider: "anthropic", modelId: "claude-c" });
 
-  // setChiefModel(null) closes the session and clears the model on reopen.
   currentModel = null;
   expect(await hub.setChiefModel(null)).toBe(true);
   expect(closeCount).toBe(2);
@@ -10888,12 +10848,10 @@ test("externalHcEvents emits debounced SceneEventIR for external lifecycle event
   await waitUntil(() => sceneEvents.length === 1);
   expect(sceneEvents[0]).toMatchObject({ kind: "actor_blocked", actorId: "ext-1" });
 
-  // Verify create emits actor_started.
   await hub.externalHcEvents!.processEvents([{ type: "create", address: "ext-2" }]);
   await waitUntil(() => sceneEvents.length === 2);
   expect(sceneEvents[1]).toMatchObject({ kind: "actor_started", actorId: "ext-2" });
 
-  // Verify dispose clears pending debounce timer so no post-dispose event fires.
   await hub.externalHcEvents!.processEvents([{ type: "activity", address: "ext-3" }]);
   await hub.dispose();
   await new Promise((resolve) => setTimeout(resolve, 60));

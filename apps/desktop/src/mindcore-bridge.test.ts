@@ -1365,7 +1365,6 @@ test("sends selection.mode, review action enum, nested extensions.mindcore, and 
     },
   ]);
 
-  // B1: default selection.mode and default maxBytes (16_384).
   const recalledDefault = await handle.recallContext({ query: "rule" });
   expect(recalledDefault.ok).toBe(true);
   expect(state.recallContextCalls[0]).toMatchObject({
@@ -1383,8 +1382,6 @@ test("sends selection.mode, review action enum, nested extensions.mindcore, and 
     recall: { selection: { mode: "selected_contexts", context_ids: ["ctx-1", "ctx-2"] } },
   });
 
-  // B2: review maps caller decisions strictly to { action: "promote" | "drop" }
-  // and requires explicit non-empty fragments for "fragment" (memo-003).
   await handle.review({ candidateId: "c1", decision: "accept", reason: "ignored" });
   const bareFragment = await handle.review({ candidateId: "c2", decision: "fragment" });
   expect(bareFragment.ok).toBe(false);
@@ -1410,7 +1407,6 @@ test("sends selection.mode, review action enum, nested extensions.mindcore, and 
     { action: "drop" },
   ]);
 
-  // B3: capture/absorb build nested extensions.mindcore and reject flat dotted keys.
   const badCapture = await handle.capture({
     content: "bad",
     extensions: { "mindcore.source_id": "doc-1" },
@@ -1436,7 +1432,6 @@ test("sends selection.mode, review action enum, nested extensions.mindcore, and 
     mindcore: { source_id: "doc-2", quote_span: { start: 2, end: 10 } },
   });
 
-  // B3: runContributions and knowledgeListPage.
   const contrib = await handle.runContributions("run-1");
   expect(contrib.ok && contrib.value.knowledgeEntryIds).toEqual(["k-1"]);
   const badLimit = await handle.knowledgeListPage({ limit: 513 });
@@ -1537,7 +1532,6 @@ test("recallContext filters records by request.kinds and computes fallback trunc
   if (!packed.ok) return;
   expect(packed.value.records.map((r) => r.recordId)).toEqual(["mem-keep"]);
   expect(packed.value.knowledge.map((k) => k.entryId)).toEqual(["k-1"]);
-  // Active record count after kind/superseded filtering is 1 and all 1 was kept; knowledge 1/1 kept.
   expect(packed.value.truncated).toBeUndefined();
 });
 
@@ -1622,7 +1616,6 @@ test("recallContext fallback honors knowledgeReserve boundaries (0, > maxBytes, 
     return openFromDeps(deps);
   };
 
-  // Case 1: knowledgeReserve: 0 skips knowledgeListPage and preserves native records/totalBytes/truncated.
   const zero = await openFallback([entry("k-should-skip", "k", "should not be fetched")]);
   const zeroPack = await zero.handle.recallContext({
     query: "rule",
@@ -1637,7 +1630,6 @@ test("recallContext fallback honors knowledgeReserve boundaries (0, > maxBytes, 
   expect(zeroPack.value.totalBytes).toBe(2_000);
   expect(zeroPack.value.truncated).toBeUndefined();
 
-  // Case 2: knowledgeReserve > maxBytes clamps knowledgeShare to maxTokens.
   const over = await openFallback([
     entry("k-too-big", "big", "b".repeat(1_500)),
     entry("k-fits", "fit", "f".repeat(900)),
@@ -1655,7 +1647,6 @@ test("recallContext fallback honors knowledgeReserve boundaries (0, > maxBytes, 
   expect(overPack.value.knowledge.map((k) => k.entryId)).toEqual(["k-fits"]);
   expect(overPack.value.totalBytes ?? 0).toBeLessThanOrEqual(1_200);
 
-  // Case 3: small positive knowledgeReserve forbids firstFit from exceeding knowledgeShare.
   const small = await openFallback([entry("k-exceeds-reserve", "k", "x".repeat(400))]);
   const smallPack = await small.handle.recallContext({
     query: "rule",
@@ -1719,9 +1710,7 @@ test("recallContext fallback honors explicit knowledgeReserve when remaining > 0
   expect(packed.ok).toBe(true);
   if (!packed.ok) return;
   expect(state.knowledgeListPageCalls).toEqual([{ limit: 64 }]);
-  // Knowledge fills to 1,800B (> remaining 1,096B and <= reserve 2,048B) instead of stopping at 900B.
   expect(packed.value.knowledge.map((k) => k.entryId)).toEqual(["k-1", "k-2"]);
-  // Records are trimmed from 3 (3,000B) to 2 (2,000B) so totalBytes stays within maxBytes.
   expect(packed.value.records.map((r) => r.recordId)).toEqual(["mem-1", "mem-2"]);
   expect(packed.value.totalBytes).toBe(3_800);
   expect(packed.value.totalBytes ?? 0).toBeLessThanOrEqual(4_096);
@@ -2202,7 +2191,6 @@ test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explici
         description: "Verify native 50/50 split and knowledgeReserve",
         aliases: ["reserve"],
       });
-      // Seed 4 active Knowledge entries via startIngest so Knowledge and Memory genuinely contend.
       const kFacts = Array.from(
         { length: 4 },
         (_, i) => `reserve-knowledge-${i} ${"k".repeat(900)}`,
@@ -2219,7 +2207,6 @@ test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explici
       if (!seededKnowledge.ok) return;
       expect(seededKnowledge.value.entries.length).toBeGreaterThanOrEqual(5);
 
-      // Seed verbose memory records exceeding the 4,096B tight recall budget.
       for (let i = 0; i < 6; i += 1) {
         const cap = await handle.capture({
           idempotencyKey: `rc2-kr-cap-${i}`,
@@ -2240,7 +2227,6 @@ test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explici
 
       const maxBytes = 4_096;
 
-      // Default 50/50 split (no JS fallback): neither knowledge nor memory starves.
       const defaultPack = await handle.recallContext({
         query: "reserve",
         maxBytes,
@@ -2252,7 +2238,6 @@ test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explici
       expect(defaultPack.value.records.length).toBeGreaterThan(0);
       expect(defaultPack.value.totalBytes ?? 0).toBeLessThanOrEqual(maxBytes);
 
-      // Explicit knowledgeReserve = maxBytes guarantees Knowledge priority first.
       const knowledgeFirst = await handle.recallContext({
         query: "reserve",
         maxBytes,
@@ -2264,7 +2249,6 @@ test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explici
       expect(knowledgeFirst.value.knowledge.length).toBeGreaterThan(0);
       expect(knowledgeFirst.value.totalBytes ?? 0).toBeLessThanOrEqual(maxBytes);
 
-      // Explicit knowledgeReserve = 0 gives Memory priority first.
       const memoryFirst = await handle.recallContext({
         query: "reserve",
         maxBytes,
@@ -2275,7 +2259,6 @@ test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explici
       if (!memoryFirst.ok) return;
       expect(memoryFirst.value.totalBytes ?? 0).toBeLessThanOrEqual(maxBytes);
 
-      // Strict, non-tautological separation proving reserve shifts budget between slots.
       expect(knowledgeFirst.value.knowledge.length).toBeGreaterThan(
         memoryFirst.value.knowledge.length,
       );
@@ -2315,7 +2298,6 @@ test("live mindcore-nshm 0.3.0 regression: recallContext ranks knowledge by CJK+
         aliases: ["cjk"],
       });
 
-      // The matching fact is not first in document order so ranking is proven.
       await seedKnowledgeFacts(handle, "rc3-cjk-ing-1", [
         "部署流程 deploy-beta 仅需灰度检查",
         "回滚策略 rollback-alpha 必须保留审计日志",
@@ -2359,7 +2341,6 @@ test("live mindcore-nshm 0.3.0 regression: listCandidates, assembleMindFrame, su
         aliases: ["api"],
       });
 
-      // listCandidates: capture defaults to subj_${mindId}; default listing finds it pending.
       const captured = await handle.capture({
         idempotencyKey: "rc3-api-cap-1",
         content: "Candidate payload MIND-API-MARKER-1",
@@ -2388,7 +2369,6 @@ test("live mindcore-nshm 0.3.0 regression: listCandidates, assembleMindFrame, su
       if (!consumed?.ok) return;
       expect(consumed.value.candidates.map((c) => c.candidateId)).toContain(capturedIds[0]!);
 
-      // assembleMindFrame returns a deterministic frame with token meter accounting.
       const frame = await handle.assembleMindFrame?.({
         recall: {
           subject: "subj_api-mind",
@@ -2407,7 +2387,6 @@ test("live mindcore-nshm 0.3.0 regression: listCandidates, assembleMindFrame, su
       expect(Array.isArray(frame.value.m2)).toBe(true);
       expect(frame.value.completenessFlags.tokenMeter.total).toBe(2048);
 
-      // supersedeKnowledge / revokeKnowledge over seeded knowledge entries.
       await seedKnowledgeFacts(handle, "rc3-api-ing-1", [
         "知识保留 policy-one 内容",
         "知识退役 policy-two 内容",
@@ -2522,7 +2501,6 @@ test("live mindcore-nshm 0.3.0 regression: auto shared_sqlite Option 2a pure-SQL
             expect(ingRes.code).toBe("READ_ONLY_SECONDARY");
           }
 
-          // Primary promotes its candidate and reads both back to prove shared visibility.
           const primRevPrim = await primHandle.review({
             candidateId: primCandidateIds[0]!,
             decision: "promote",

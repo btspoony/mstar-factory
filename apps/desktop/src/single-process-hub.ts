@@ -2479,7 +2479,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     })();
     return mcpBinaryStatus;
   };
-  // shortcut: Promise.withResolvers is absent from the configured lib target; upgrade when lib >= es2024.
+  // shortcut: Promise.withResolvers is absent from the configured lib target; upgrade: lib >= es2024.
   const waitForReadiness =
     options.readinessWait ??
     ((ms: number): Promise<void> =>

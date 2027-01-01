@@ -179,10 +179,8 @@ test("consumer drops title churn before AttentionGate, handles foreground as L0,
   expect(ingested.find((e) => e.eventType === "foreground")?.explicitTier).toBe("L0");
   expect(ingested.find((e) => e.eventType === "session.shell_fallback")?.explicitTier).toBe("L2");
 
-  // Not yet timed out at 9_999 ms elapsed.
   nowMs = 10_999;
   expect(consumer.checkReadiness()).toHaveLength(0);
-  // Times out at 10_000 ms elapsed.
   nowMs = 11_000;
   const timeouts = consumer.checkReadiness();
   expect(timeouts).toHaveLength(2);
@@ -290,7 +288,6 @@ test("caches unresolved addresses so repeated events resolve once and evicts the
   expect(calls.get("local/boom")).toBe(1);
   expect(calls.get("local/known")).toBe(1);
 
-  // Fill the bounded cache past capacity, then prove the oldest entry was evicted.
   const fill = Array.from({ length: 257 }, (_, index) => ({
     type: "status",
     address: `local/fill-${index}`,
@@ -323,7 +320,6 @@ test("negative factory lookups stay cached within TTL and refresh after expiry",
     },
   });
 
-  // (a) repeated misses and resolver failures within TTL resolve once.
   await consumer.processEvents([
     { type: "status", address: "local/unknown", status: "working" },
     { type: "status", address: "local/unknown", status: "working" },
@@ -341,7 +337,6 @@ test("negative factory lookups stay cached within TTL and refresh after expiry",
     sessionKey: "default",
   });
 
-  // (b) past TTL the resolver runs again and the now-resolved factory is attached.
   clock += 1;
   resolved = true;
   ingested.length = 0;
@@ -360,7 +355,6 @@ test("negative factory lookups stay cached within TTL and refresh after expiry",
     factoryId: "factory-9",
   });
 
-  // Positive hits stay cached past the negative TTL.
   clock += NEGATIVE_CACHE_TTL_MS * 10;
   ingested.length = 0;
   await consumer.processEvents([{ type: "status", address: "local/unknown", status: "working" }]);
@@ -393,7 +387,6 @@ test("pollOnce refreshes a previously-negative pending readiness address before 
   consumer.registerPendingReadiness({ address: "local/pending", profile: "claude", waitMs: 5_000 });
   resolved = true;
 
-  // (c) pollOnce force-refreshes the negative entry without waiting for the TTL.
   await consumer.pollOnce();
   expect(calls).toBe(2);
 

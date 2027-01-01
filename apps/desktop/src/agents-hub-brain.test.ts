@@ -1299,7 +1299,6 @@ test("overlapping discover calls serialize without concurrent runs and return sn
   const pDefault = port.discover();
   const pLoginTrue = port.discover({ loginShell: true });
   const pLoginFalse = port.discover({ loginShell: false });
-  // Only the first discover call should have started; both loginShell calls wait.
   expect(callOrder).toEqual(["default"]);
   expect(inFlight).toBe(1);
 
@@ -1574,7 +1573,6 @@ async function runCrossSegmentRounds(
     now: () => 1_000,
   });
   for (let round = 1; round <= 15; round += 1) {
-    // Constraints appear ONLY in round 1; later rounds carry fresh material without them.
     const transcript =
       round === 1
         ? [
@@ -1643,7 +1641,6 @@ test("createDefaultHandoffCompactor preserves all constraints across 15 cross-se
 test("15-round recall measurement detects dropped constraints and fails when previousHeader is ignored", async () => {
   const fullHeader = `Round 15 handoff summary.\n${RECALL_CONSTRAINTS.join("\n")}`;
   expect(recallOf(fullHeader)).toBe(1);
-  // Losing one constraint is visible; losing two falls below the 0.90 threshold.
   expect(recallOf(`Round 15 handoff summary.\n${RECALL_CONSTRAINTS.slice(0, 9).join("\n")}`)).toBeLessThan(1);
   expect(recallOf(`Round 15 handoff summary.\n${RECALL_CONSTRAINTS.slice(0, 8).join("\n")}`)).toBeLessThan(0.9);
 

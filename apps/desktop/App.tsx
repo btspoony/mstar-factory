@@ -184,7 +184,7 @@ async function loadAppFixture(): Promise<AppTestFixture | null> {
     if (typeof parsed !== "object" || parsed === null) return null;
     const fixture = parsed as AppTestFixture;
     if (fixture.prefsDelayMs !== undefined && fixture.prefsDelayMs > 0) {
-      // shortcut: Promise.withResolvers is absent from the configured lib target; upgrade when lib >= es2024.
+      // shortcut: Promise.withResolvers is absent from the configured lib target; upgrade: lib >= es2024.
       await new Promise<void>((resolve) => setTimeout(resolve, fixture.prefsDelayMs));
     }
     return fixture;

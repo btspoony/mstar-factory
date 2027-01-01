@@ -96,7 +96,6 @@ test("bridge lazy-starts single view serve instance with lang=zh, falls back fro
     now: () => 5_000,
   });
 
-  // Never starts on bridge creation.
   expect(startArgs).toHaveLength(0);
 
   const open1 = await bridge.openNode({ deeplinkPath: "/bundles/b1" });
@@ -208,7 +207,6 @@ test("decide enforces HARD RED LINE: rejects AI/unconfirmed calls and wildcards 
     }),
   ).toMatchObject({ ok: false, code: "INVALID_BUNDLE" });
 
-  // Reject missing / non-string-or-number / NaN revision before coercing to string.
   for (const badRevision of [undefined, null, {}, Number.NaN, "   "]) {
     expect(
       await bridge.decide({
@@ -267,12 +265,10 @@ test("bridge decide is idempotent for an identical successful request and does n
   expect(second).toEqual({ ok: true, data: { decided: true } });
   expect(nativeCalls).toBe(1);
 
-  // A different option at the same revision is not deduped and reaches the CLI.
   const other = await bridge.decide({ ...request, action: "hold", option: "hold" });
   expect(other.ok).toBe(false);
   expect(nativeCalls).toBe(2);
 
-  // A second bridge sharing the cache also stays idempotent.
   const sibling = createMstarViewBridge({ factoryExec: exec.exec, repoHandle: "repo_1", recordedDecisions: shared });
   const third = await sibling.decide(request);
   expect(third).toEqual({ ok: true, data: { decided: true } });
@@ -520,13 +516,10 @@ test("bridge decide dedupeKey differentiates supersedes and target scope", async
   };
   expect((await bridgeA.decide(base)).ok).toBe(true);
   expect(calls).toHaveLength(1);
-  // Same request on same scope is deduped.
   expect((await bridgeA.decide(base)).ok).toBe(true);
   expect(calls).toHaveLength(1);
-  // Adding supersedes must NOT be deduped.
   expect((await bridgeA.decide({ ...base, supersedes: "dec-prev" })).ok).toBe(true);
   expect(calls).toHaveLength(2);
-  // Different repoHandle must NOT be deduped even with shared cache.
   expect((await bridgeB.decide(base)).ok).toBe(true);
   expect(calls).toHaveLength(3);
   await bridgeA.dispose();
