@@ -62,6 +62,7 @@
     "src/components/ReadinessHull.tsx",
     "src/components/AppearanceSettings.tsx",
     "src/components/FactoryScene.tsx",
+    "src/components/ui-primitives.tsx",
     "src/components/FactoryScene.test.tsx",
     "src/components/OnboardingView.tsx",
     "src/components/OnboardingView.test.tsx",

@@ -1,21 +1,23 @@
-import { Scroll, Text, View, effect, keymap, signal, untracked } from "nsh";
+import { Canvas, Path2D, Scroll, Text, View, effect, keymap, signal, token, untracked } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { AttachedRepo } from "../factory-exec";
 import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { SingleProcessHub } from "../single-process-hub";
 import { factoryRefusalText } from "../console-state";
 import type { SceneHubV08Extensions } from "../console-state-ports";
+import { DecorativeGlyph, MiniIcon, SettingsRow, SettingsSection } from "./ui-primitives";
 
-interface RepoMountPanelProps {
+export interface RepoMountPanelProps {
   readonly hub: SingleProcessHub | null;
-  readonly open: boolean;
+  readonly open?: boolean;
   readonly factories?: readonly { readonly id: string; readonly name: string }[];
   readonly selectedFactoryId?: string | null;
   readonly orchestratorCounts?: Readonly<Record<string, number>>;
   readonly onFactoryCreated?: () => void | Promise<void>;
   readonly onFallbackLaunchOrche?: (factoryId: string) => void;
   readonly engineDispatchNotice?: string | null;
-  readonly onClose: () => void;
+  readonly onClose?: () => void;
+  readonly detailMode?: boolean;
 }
 
 export interface RepoProjectGroup {
@@ -139,17 +141,47 @@ export async function executeLaunchOrche(input: {
   }
 }
 
-const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
-const secondaryButton = `min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-1 ${focusRing}`;
+const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
+const SECONDARY_BUTTON = `min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1 ${FOCUS_RING}`;
+const PRIMARY_BUTTON = `min-h-9 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${FOCUS_RING}`;
+const INPUT_CLASS = `min-h-9 min-w-0 flex-1 rounded-(--radius-xs) border border-edge-strong bg-code-bg px-2.5 py-1 text-(length:--text-copy) text-ink ${FOCUS_RING}`;
+
+const FOLDER_GLYPH_PATH = "M3 5a1 1 0 0 1 1-1h5l2.5 3H20a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18";
+const FOLDER_GLYPH_SIDE = 16;
+let folderGlyphPath: Path2D | null = null;
+
+function FolderGlyph() {
+  folderGlyphPath ??= new Path2D(FOLDER_GLYPH_PATH);
+  return (
+    <Canvas
+      accessibilityElementsHidden
+      style={{ width: FOLDER_GLYPH_SIDE, height: FOLDER_GLYPH_SIDE, pointerEvents: "none" }}
+      draw={(cx, box) => {
+        cx.save();
+        cx.scale(box.width / 24, box.height / 24);
+        cx.strokeStyle = token("ink-dim");
+        cx.lineWidth = 1.8;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        cx.stroke(folderGlyphPath!);
+        cx.restore();
+      }}
+    />
+  );
+}
 
 export function RepoMountPanel(props: RepoMountPanelProps) {
   const path = signal("");
   const repos = signal<readonly AttachedRepo[]>([]);
+  const repoPaths = signal<Readonly<Record<string, string>>>({});
   const attachError = signal<string | null>(null);
   const rowErrors = signal<Readonly<Record<string, string | undefined>>>({});
   const chosenFactoryId = signal<string | null | undefined>(undefined);
   const newProjectName = signal("");
-  const projectNotice = signal<string | null>(null);
+  const newProjectOpen = signal(false);
+  const projectNotice = signal<{ readonly text: string; readonly tone: "success" | "error" } | null>(
+    null,
+  );
   const creatingProject = signal(false);
   const launchingFactoryId = signal<string | null>(null);
   const launchDraft = signal<{
@@ -158,6 +190,9 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     readonly task: string;
   } | null>(null);
   const localFactories = signal<readonly { readonly id: string; readonly name: string }[]>([]);
+  // detailMode undefined means a legacy caller (ForemanConsole/probes); explicit boolean is the in-shell page mode.
+  const pageMode = () => props.detailMode !== undefined;
+  const showDetail = () => props.detailMode === true;
 
   const allFactories = (): readonly { readonly id: string; readonly name: string }[] => {
     const base = props.factories ?? [];
@@ -173,6 +208,12 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
 
   const bindingLabel = (repoHandle: string): string => {
     const factoryIdValue = props.hub?.repoBindingFor?.(repoHandle) ?? null;
+    if (pageMode()) {
+      if (factoryIdValue === null) return "未关联项目";
+      const factory = allFactories().find((item) => item.id === factoryIdValue);
+      if (!showDetail()) return `所属项目：${factory?.name ?? factoryIdValue}`;
+      return factory !== undefined ? `所属项目：${factory.name} (${factoryIdValue})` : `所属项目：${factoryIdValue}`;
+    }
     if (factoryIdValue === null) return "未绑定工厂";
     const factory = allFactories().find((item) => item.id === factoryIdValue);
     return factory !== undefined
@@ -181,23 +222,25 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
   };
 
   effect(() => {
-    if (!props.open) return;
-    return keymap.bind("escape", () => props.onClose());
+    if (props.open === false || pageMode() || props.onClose === undefined) return;
+    return keymap.bind("escape", () => props.onClose?.());
   });
 
   effect(() => {
-    if (!props.open) return;
+    if (props.open === false) return;
     const hub = props.hub;
     untracked(() => {
       chosenFactoryId.set(undefined);
       attachError.set(null);
       rowErrors.set({});
       newProjectName.set("");
+      newProjectOpen.set(false);
       projectNotice.set(null);
       creatingProject.set(false);
       launchingFactoryId.set(null);
       launchDraft.set(null);
       localFactories.set([]);
+      repoPaths.set({});
       repos.set(hub?.listMountedRepos?.() ?? []);
     });
   });
@@ -233,6 +276,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     path.set("");
     attachError.set(null);
     repos.set([...(hub.listMountedRepos?.() ?? [...repos(), result.value])]);
+    repoPaths.set({ ...repoPaths(), [result.value.repoHandle]: value });
   };
 
   const verify = async (handle: string): Promise<void> => {
@@ -271,18 +315,24 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     setRowError(handle, null);
     const mounted = hub.listMountedRepos?.();
     repos.set((mounted ?? repos()).filter((item) => item.repoHandle !== handle));
+    const nextPaths = { ...repoPaths() };
+    delete nextPaths[handle];
+    repoPaths.set(nextPaths);
   };
 
   const createProject = async (): Promise<void> => {
     const name = newProjectName().trim();
     if (name === "") {
-      projectNotice.set("请输入项目名称");
+      projectNotice.set({ text: "请输入项目名称", tone: "error" });
       return;
     }
     const hub = props.hub;
     const create = hub?.createFactory;
     if (hub === null || typeof create !== "function") {
-      projectNotice.set("新建项目暂不可用：当前连接未提供创建项目接口");
+      projectNotice.set({
+        text: "新建项目暂不可用：当前连接未提供创建项目接口",
+        tone: "error",
+      });
       return;
     }
     if (creatingProject()) return;
@@ -292,16 +342,22 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
       const created = await create.call(hub, name);
       if (props.hub !== hub) return;
       if (created === null || created === undefined) {
-        projectNotice.set("新建项目未完成，请稍后重试");
+        projectNotice.set({ text: "新建项目未完成，请稍后重试", tone: "error" });
         return;
       }
       localFactories.set([...localFactories(), { id: created.id, name: created.name }]);
       chosenFactoryId.set(created.id);
       newProjectName.set("");
-      projectNotice.set(`已创建项目「${created.name}」，当前已选为目录挂载目标`);
+      newProjectOpen.set(false);
+      projectNotice.set({
+        text: pageMode()
+          ? `已创建项目「${created.name}」，当前已选为关联目录的目标项目`
+          : `已创建项目「${created.name}」，当前已选为目录挂载目标`,
+        tone: "success",
+      });
       await props.onFactoryCreated?.();
     } catch {
-      projectNotice.set("新建项目未完成，请稍后重试");
+      projectNotice.set({ text: "新建项目未完成，请稍后重试", tone: "error" });
     } finally {
       creatingProject.set(false);
     }
@@ -325,12 +381,12 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     if (launchingFactoryId() !== null) return;
     const trimmedTask = task.trim();
     if (trimmedTask === "") {
-      projectNotice.set("请先填写开工任务内容");
+      projectNotice.set({ text: "请先填写开工任务内容", tone: "error" });
       return;
     }
     const trimmedRepoHandle = repoHandle?.trim() ?? "";
     if (trimmedRepoHandle === "") {
-      projectNotice.set(ZERO_REPO_LAUNCH_COPY);
+      projectNotice.set({ text: ZERO_REPO_LAUNCH_COPY, tone: "error" });
       return;
     }
     const hub = props.hub;
@@ -345,7 +401,10 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
         onFallbackLaunchOrche: props.onFallbackLaunchOrche,
       });
       if (props.hub !== hub) return;
-      projectNotice.set(outcome.notice);
+      projectNotice.set({
+        text: outcome.notice,
+        tone: outcome.launched ? "success" : "error",
+      });
       if (outcome.clearDraft) launchDraft.set(null);
     } finally {
       launchingFactoryId.set(null);
@@ -363,9 +422,9 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     return (
       <View
         testID={`repo-launch-draft-${group.factoryId}`}
-        class="gap-2 rounded-(--radius-sm) border border-edge bg-surface-raised p-3"
+        class="gap-2 border-t border-edge bg-surface-raised px-3 py-2.5"
       >
-        <Text class="text-(length:--text-label) font-semibold text-ink">确认新开工头任务与目录</Text>
+        <Text class="text-(length:--text-label) font-semibold text-ink">确认新开工头任务与关联目录</Text>
         {dispatchNotice() !== null ? (
           <Text
             testID={`repo-launch-engine-notice-${group.factoryId}`}
@@ -376,7 +435,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
         ) : null}
         {group.repos.length > 0 ? (
           <View class="flex-row flex-wrap items-center gap-1.5">
-            <Text class="text-(length:--text-label) text-ink-dim">目标目录</Text>
+            <Text class="text-(length:--text-label) text-ink-dim">目标关联目录</Text>
             {group.repos.map((repo) => {
               const isTarget = () => targetRepoHandle() === repo.repoHandle;
               return (
@@ -387,7 +446,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
                     const current = launchDraft();
                     if (current !== null) launchDraft.set({ ...current, repoHandle: repo.repoHandle });
                   }}
-                  class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${focusRing} ${
+                  class={`min-h-6 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${FOCUS_RING} ${
                     isTarget() ? "border-accent bg-bubble" : "border-edge bg-surface"
                   }`}
                 >
@@ -412,7 +471,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
             const current = launchDraft();
             if (current !== null) launchDraft.set({ ...current, task: event.value });
           }}
-          class={`min-h-8 min-w-0 rounded-(--radius-sm) border border-edge-strong bg-surface px-2 py-1 text-(length:--text-label) text-ink ${focusRing}`}
+          class={`min-h-8 min-w-0 rounded-(--radius-xs) border border-edge-strong bg-code-bg px-2 py-1 text-(length:--text-label) text-ink ${FOCUS_RING}`}
         />
         <View class="flex-row items-center gap-2">
           <Button
@@ -429,16 +488,16 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
               const selectedHandle = resolveLaunchRepoHandle(group.repos, current.repoHandle);
               void launchOrche(current.factoryId, selectedHandle ?? undefined, current.task);
             }}
-            class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
+            class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-accent bg-bubble px-3 py-1 disabled:opacity-40 ${FOCUS_RING}`}
           >
-            <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+            <Text class="text-(length:--text-label) font-semibold text-accent">
               {launchingFactoryId() === group.factoryId ? "发起中..." : "确认开工"}
             </Text>
           </Button>
           <Button
             testID={`repo-launch-cancel-${group.factoryId}`}
             onPress={() => launchDraft.set(null)}
-            class={secondaryButton}
+            class={SECONDARY_BUTTON}
           >
             <Text class="text-(length:--text-label) text-ink">取消</Text>
           </Button>
@@ -450,54 +509,63 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
   const renderRepoRow = (repo: AttachedRepo) => (
     <View
       testID={`repo-row-${repo.repoHandle}`}
-      class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3"
+      class="gap-2 border-t border-edge bg-surface-raised px-3 py-2.5"
     >
-      <View class="flex-row items-center gap-2">
-        <Text class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-ink">
-          {repo.displayName}
-        </Text>
-        <Text class="text-(length:--text-label) text-ink-dim">{repo.defaultBranch}</Text>
+      <View class="flex-row items-center gap-3">
+        <FolderGlyph />
+        <View class="min-w-0 flex-1 gap-0.5">
+          <Text class="text-(length:--text-copy) font-semibold text-ink">{repo.displayName}</Text>
+          <Text class="text-(length:--text-label) text-ink-faint">
+            {repoPaths()[repo.repoHandle] ?? "本机选择的文件夹"}
+          </Text>
+          <Text testID={`repo-binding-${repo.repoHandle}`} class="text-(length:--text-label) text-ink-dim">
+            {bindingLabel(repo.repoHandle)}
+          </Text>
+        </View>
+        <View class="flex-row shrink-0 items-center gap-1.5">
+          <DecorativeGlyph glyph="✓" class="text-(length:--text-label) font-semibold text-positive" />
+          <Text class="text-(length:--text-label) font-semibold text-positive">已关联</Text>
+        </View>
       </View>
-      <Text class="text-(length:--text-label) text-ink-faint">{repo.headCommit}</Text>
-      <Text
-        testID={`repo-binding-${repo.repoHandle}`}
-        class="text-(length:--text-label) text-ink-dim"
-      >
-        {bindingLabel(repo.repoHandle)}
-      </Text>
-      {repo.ignoresMstar ? (
-        <Text testID="repo-gitignore-ok" class="text-(length:--text-label) text-ink-dim">
-          已忽略 .mstar/
-        </Text>
-      ) : (
-        <Text testID="repo-gitignore-missing" class="text-(length:--text-label) text-warn">
-          未忽略 .mstar/
-        </Text>
-      )}
-      {rowErrors()[repo.repoHandle] !== undefined ? (
-        <Text
-          testID={`repo-error-${repo.repoHandle}`}
-          class="text-(length:--text-label) text-warn"
-        >
-          {rowErrors()[repo.repoHandle]}
-        </Text>
+      {showDetail() ? (
+        <View class="gap-2">
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Text testID={`repo-detail-${repo.repoHandle}`} class="text-(length:--text-label) text-ink-dim">
+              {`${repo.defaultBranch} · ${repo.headCommit}`}
+            </Text>
+            {repo.ignoresMstar ? (
+              <Text testID="repo-gitignore-ok" class="text-(length:--text-label) text-positive">
+                已忽略 .mstar/
+              </Text>
+            ) : (
+              <Text testID="repo-gitignore-missing" class="text-(length:--text-label) text-warn">
+                未忽略 .mstar/
+              </Text>
+            )}
+          </View>
+          {rowErrors()[repo.repoHandle] !== undefined ? (
+            <Text testID={`repo-error-${repo.repoHandle}`} role="alert" class="text-(length:--text-label) text-danger">
+              {rowErrors()[repo.repoHandle]}
+            </Text>
+          ) : null}
+          <View class="flex-row gap-2">
+            <Button
+              testID={`repo-verify-${repo.repoHandle}`}
+              onPress={() => void verify(repo.repoHandle)}
+              class={SECONDARY_BUTTON}
+            >
+              <Text class="text-(length:--text-label) text-ink">校验</Text>
+            </Button>
+            <Button
+              testID={`repo-detach-${repo.repoHandle}`}
+              onPress={() => void detach(repo.repoHandle)}
+              class={SECONDARY_BUTTON}
+            >
+              <Text class="text-(length:--text-label) text-ink">卸载</Text>
+            </Button>
+          </View>
+        </View>
       ) : null}
-      <View class="flex-row gap-2">
-        <Button
-          testID={`repo-verify-${repo.repoHandle}`}
-          onPress={() => void verify(repo.repoHandle)}
-          class={secondaryButton}
-        >
-          <Text class="text-(length:--text-label) text-ink">校验</Text>
-        </Button>
-        <Button
-          testID={`repo-detach-${repo.repoHandle}`}
-          onPress={() => void detach(repo.repoHandle)}
-          class={secondaryButton}
-        >
-          <Text class="text-(length:--text-label) text-ink">卸载</Text>
-        </Button>
-      </View>
     </View>
   );
 
@@ -513,168 +581,253 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
 
   return (
     <>
-      {props.open ? (
+      {props.open !== false ? (
         <View
           testID="repo-mount-panel"
-          role="dialog"
-          accessibilityLabel="挂载代码仓库"
-          class="absolute left-0 right-0 top-0 bottom-0 flex-col bg-surface"
+          accessibilityLabel="项目与关联目录"
+          class="absolute left-0 right-0 top-0 bottom-0 flex-col bg-canvas-bg"
         >
-          <View class="flex-row items-center gap-2 border-b border-edge px-4 py-3">
-            <View class="min-w-0 flex-1 gap-0.5">
-              <Text class="text-(length:--text-heading) font-semibold text-ink">仓库管理</Text>
-              <Text class="text-(length:--text-label) text-ink-dim">1 个项目可挂多个目录，目录下可同时运行多个工头</Text>
-            </View>
-            <Button testID="repo-panel-close" onPress={props.onClose} class={secondaryButton}>
-              <Text class="text-(length:--text-label) text-ink">关闭</Text>
-            </Button>
-          </View>
+          <Scroll testID="repo-mount-scroll" class="min-h-0 flex-1" contentClass="items-center px-4 py-5">
+            <View class="w-full max-w-[920px] gap-4">
+              <View class="flex-row items-center gap-3">
+                <View class="min-w-0 flex-1 gap-0.5">
+                  <Text class="text-(length:--text-title) font-semibold text-ink">项目</Text>
+                  <Text class="text-(length:--text-label) text-ink-dim">
+                    {allFactories().length > 0
+                      ? `${allFactories().length} 个项目 · ${repos().length} 个关联目录`
+                      : "先创建项目，再关联目录。"}
+                  </Text>
+                </View>
+                <View class="flex-row items-center gap-2">
+                  {!pageMode() && props.onClose !== undefined ? (
+                    <Button
+                      testID="repo-panel-close"
+                      onPress={() => props.onClose?.()}
+                      class={SECONDARY_BUTTON}
+                    >
+                      <Text class="text-(length:--text-label) text-ink">返回</Text>
+                    </Button>
+                  ) : null}
+                  {newProjectOpen() ? null : (
+                    <Button
+                      testID="repo-new-project"
+                      onPress={() => {
+                        newProjectOpen.set(true);
+                        projectNotice.set(null);
+                      }}
+                      class={PRIMARY_BUTTON}
+                    >
+                      <Text class="text-(length:--text-label) font-semibold text-primary-ink">+ 新建项目</Text>
+                    </Button>
+                  )}
+                </View>
+              </View>
 
-          <View class="gap-2 border-b border-edge px-4 py-3">
-            <View testID="repo-factory-selector" class="flex-row flex-wrap items-center gap-1.5">
-              <Text class="text-(length:--text-label) text-ink-dim">绑定工厂</Text>
-              {allFactories().map((factory) => {
-                const isSelected = effectiveFactoryId() === factory.id;
-                return (
+              {projectNotice() !== null && projectNotice()!.tone === "error" ? (
+                <Text testID="repo-project-notice" role="alert" class="text-(length:--text-label) text-danger">
+                  {projectNotice()!.text}
+                </Text>
+              ) : projectNotice() !== null ? (
+                <Text testID="repo-project-notice" class="text-(length:--text-label) text-positive">
+                  {projectNotice()!.text}
+                </Text>
+              ) : null}
+
+              {newProjectOpen() ? (
+                <SettingsSection title="新建项目" subtitle="创建项目后，再把关联目录关联到它。">
+                  <SettingsRow class="flex-wrap">
+                    <Input
+                      testID="repo-new-project-input"
+                      accessibilityLabel="项目名称"
+                      value={newProjectName()}
+                      placeholder="输入项目名称，例如移动端改版"
+                      onChange={(event) => newProjectName.set(event.value)}
+                      onSubmit={() => void createProject()}
+                      class={`min-h-9 min-w-0 flex-1 rounded-(--radius-xs) border border-edge-strong bg-code-bg px-2.5 py-1 text-(length:--text-label) text-ink ${FOCUS_RING}`}
+                    />
+                    <Button
+                      testID="repo-create-project"
+                      disabled={creatingProject()}
+                      onPress={() => void createProject()}
+                      class={PRIMARY_BUTTON}
+                    >
+                      <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                        {creatingProject() ? "创建中..." : "创建项目"}
+                      </Text>
+                    </Button>
+                    <Button
+                      testID="repo-cancel-new-project"
+                      onPress={() => {
+                        newProjectOpen.set(false);
+                        newProjectName.set("");
+                        projectNotice.set(null);
+                      }}
+                      class={SECONDARY_BUTTON}
+                    >
+                      <Text class="text-(length:--text-label) text-ink">取消</Text>
+                    </Button>
+                  </SettingsRow>
+                </SettingsSection>
+              ) : null}
+
+              <SettingsSection testID="repo-attach-section" title="关联目录">
+                <View class="flex-row items-center gap-1.5 px-1">
+                  <MiniIcon name="info" />
+                  <Text class="text-(length:--text-label) text-ink-dim">
+                    输入本机文件夹的完整路径（例如 ~/Developer/atlas/desktop），确认后关联到项目。
+                  </Text>
+                </View>
+                <View testID="repo-factory-selector" class="flex-row flex-wrap items-center gap-1.5 px-1">
+                  <Text class="text-(length:--text-label) text-ink-dim">
+                    {pageMode() ? "关联到项目" : "绑定工厂"}
+                  </Text>
+                  {allFactories().map((factory) => {
+                    const isSelected = effectiveFactoryId() === factory.id;
+                    return (
+                      <Button
+                        testID={`repo-bind-factory-${factory.id}`}
+                        accessibilityState={{ selected: isSelected }}
+                        onPress={() => chosenFactoryId.set(factory.id)}
+                        class={`min-h-6 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${FOCUS_RING} ${
+                          isSelected ? "border-accent bg-bubble" : "border-edge bg-surface-raised"
+                        }`}
+                      >
+                        <Text
+                          class={`text-(length:--text-label) ${
+                            isSelected ? "font-semibold text-accent" : "text-ink-dim"
+                          }`}
+                        >
+                          {factory.name}
+                        </Text>
+                      </Button>
+                    );
+                  })}
                   <Button
-                    testID={`repo-bind-factory-${factory.id}`}
-                    accessibilityState={{ selected: isSelected }}
-                    onPress={() => chosenFactoryId.set(factory.id)}
-                    class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${focusRing} ${
-                      isSelected ? "border-accent bg-bubble" : "border-edge bg-surface"
+                    testID="repo-bind-factory-none"
+                    accessibilityState={{ selected: effectiveFactoryId() === null }}
+                    onPress={() => chosenFactoryId.set(null)}
+                    class={`min-h-6 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${FOCUS_RING} ${
+                      effectiveFactoryId() === null ? "border-accent bg-bubble" : "border-edge bg-surface-raised"
                     }`}
                   >
                     <Text
                       class={`text-(length:--text-label) ${
-                        isSelected ? "font-semibold text-accent" : "text-ink-dim"
+                        effectiveFactoryId() === null ? "font-semibold text-accent" : "text-ink-dim"
                       }`}
                     >
-                      {factory.name}
+                      {pageMode() ? "暂不关联" : "不绑定"}
                     </Text>
-                  </Button>
-                );
-              })}
-              <Button
-                testID="repo-bind-factory-none"
-                accessibilityState={{ selected: effectiveFactoryId() === null }}
-                onPress={() => chosenFactoryId.set(null)}
-                class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${focusRing} ${
-                  effectiveFactoryId() === null ? "border-accent bg-bubble" : "border-edge bg-surface"
-                }`}
-              >
-                <Text
-                  class={`text-(length:--text-label) ${
-                    effectiveFactoryId() === null ? "font-semibold text-accent" : "text-ink-dim"
-                  }`}
-                >
-                  不绑定
-                </Text>
-              </Button>
-            </View>
-            <View class="flex-row gap-2">
-              <Input
-                testID="repo-path-input"
-                accessibilityLabel="仓库路径"
-                value={path()}
-                placeholder="输入仓库根目录路径"
-                onChange={(event) => path.set(event.value)}
-                onSubmit={() => void attach()}
-                class={`min-h-9 min-w-0 flex-1 rounded-(--radius-sm) border border-edge-strong bg-surface px-2 py-1 text-(length:--text-copy) text-ink ${focusRing}`}
-              />
-              <Button
-                testID="repo-attach"
-                onPress={() => void attach()}
-                class={`min-h-9 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 ${focusRing}`}
-              >
-                <Text class="text-(length:--text-label) font-semibold text-primary-ink">挂载仓库</Text>
-              </Button>
-            </View>
-            <View class="flex-row gap-2">
-              <Input
-                testID="repo-new-project-input"
-                accessibilityLabel="新建项目名称"
-                value={newProjectName()}
-                placeholder="输入新项目名"
-                onChange={(event) => newProjectName.set(event.value)}
-                onSubmit={() => void createProject()}
-                class={`min-h-8 min-w-0 flex-1 rounded-(--radius-sm) border border-edge-strong bg-surface px-2 py-1 text-(length:--text-label) text-ink ${focusRing}`}
-              />
-              <Button
-                testID="repo-create-project"
-                disabled={creatingProject()}
-                onPress={() => void createProject()}
-                class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-accent bg-surface px-3 py-1 disabled:opacity-40 ${focusRing}`}
-              >
-                <Text class="text-(length:--text-label) font-semibold text-accent">
-                  {creatingProject() ? "创建中..." : "新建项目"}
-                </Text>
-              </Button>
-            </View>
-            {attachError() !== null ? (
-              <Text testID="repo-mount-error" class="text-(length:--text-label) text-warn">
-                {attachError()}
-              </Text>
-            ) : null}
-            {projectNotice() !== null ? (
-              <Text testID="repo-project-notice" class="text-(length:--text-label) text-ink-dim">
-                {projectNotice()}
-              </Text>
-            ) : null}
-          </View>
-
-          <Scroll testID="repo-mount-scroll" class="flex-1" contentClass="gap-3 px-4 py-3">
-            {projectGroups().groups.map((group) => (
-              <View
-                testID={`repo-project-group-${group.factoryId}`}
-                class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
-              >
-                <View class="flex-row flex-wrap items-center gap-2">
-                  <View class="min-w-0 flex-1 gap-0.5">
-                    <Text class="text-(length:--text-copy) font-semibold text-ink">{group.factoryName}</Text>
-                    <Text
-                      testID={`repo-project-counts-${group.factoryId}`}
-                      class="text-(length:--text-label) text-ink-dim"
-                    >
-                      {`${group.repos.length} 目录 · ${group.orchestratorCount} 工头`}
-                    </Text>
-                  </View>
-                  <Button
-                    testID={`repo-attach-target-${group.factoryId}`}
-                    onPress={() => {
-                      chosenFactoryId.set(group.factoryId);
-                      projectNotice.set(`目录挂载目标已设为「${group.factoryName}」，输入路径后点击挂载仓库`);
-                    }}
-                    class={secondaryButton}
-                  >
-                    <Text class="text-(length:--text-label) text-ink">挂载目录</Text>
-                  </Button>
-                  <Button
-                    testID={`repo-launch-orche-${group.factoryId}`}
-                    disabled={launchingFactoryId() !== null}
-                    onPress={() => openLaunchDraft(group)}
-                    class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
-                  >
-                    <Text class="text-(length:--text-label) font-semibold text-primary-ink">+ 新开工头</Text>
                   </Button>
                 </View>
-                {renderLaunchDraft(group)}
-                {group.repos.length > 0 ? group.repos.map((repo) => renderRepoRow(repo)) : null}
-              </View>
-            ))}
-            {projectGroups().unboundRepos.length > 0 ? (
-              <View
-                testID="repo-project-unbound"
-                class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
-              >
-                <Text class="text-(length:--text-copy) font-semibold text-ink">未绑定项目的目录</Text>
-                {projectGroups().unboundRepos.map((repo) => renderRepoRow(repo))}
-              </View>
-            ) : null}
-            {repos().length === 0 ? (
-              <Text testID="repo-empty" class="py-4 text-(length:--text-copy) text-ink-dim">
-                还没有挂载仓库
-              </Text>
-            ) : null}
+                <SettingsRow class="min-h-14">
+                  <Input
+                    testID="repo-path-input"
+                    accessibilityLabel="关联目录路径"
+                    value={path()}
+                    placeholder="输入关联目录路径，例如 ~/Developer/atlas/desktop"
+                    onChange={(event) => path.set(event.value)}
+                    onSubmit={() => void attach()}
+                    class={INPUT_CLASS}
+                  />
+                  <Button testID="repo-attach" onPress={() => void attach()} class={SECONDARY_BUTTON}>
+                    <Text class="text-(length:--text-label) font-semibold text-ink">确认关联</Text>
+                  </Button>
+                </SettingsRow>
+                {attachError() !== null ? (
+                  <Text testID="repo-mount-error" role="alert" class="text-(length:--text-label) text-danger">
+                    {attachError()}
+                  </Text>
+                ) : null}
+              </SettingsSection>
+
+              {projectGroups().groups.map((group) => (
+                <SettingsSection testID={`repo-project-group-${group.factoryId}`}>
+                  <View class="flex-row flex-wrap items-center gap-2 px-1">
+                    <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                      <FolderGlyph />
+                      <View class="min-w-0 flex-1 gap-0.5">
+                        <Text class="text-(length:--text-heading) font-semibold text-ink">
+                          {group.factoryName}
+                        </Text>
+                        <Text
+                          testID={`repo-project-counts-${group.factoryId}`}
+                          class="text-(length:--text-label) text-ink-dim"
+                        >
+                          {pageMode()
+                            ? `${group.repos.length} 个关联目录 · ${group.orchestratorCount} 个工头`
+                            : `${group.repos.length} 目录 · ${group.orchestratorCount} 工头`}
+                        </Text>
+                      </View>
+                    </View>
+                    <View class="flex-row items-center gap-2">
+                      <Button
+                        testID={`repo-attach-target-${group.factoryId}`}
+                        onPress={() => {
+                          chosenFactoryId.set(group.factoryId);
+                          projectNotice.set({
+                            text: pageMode()
+                              ? `关联目标已设为「${group.factoryName}」，输入路径后点击确认关联`
+                              : `目录挂载目标已设为「${group.factoryName}」，输入路径后点击挂载仓库`,
+                            tone: "success",
+                          });
+                        }}
+                        class={SECONDARY_BUTTON}
+                      >
+                        <Text class="text-(length:--text-label) text-ink">关联目录</Text>
+                      </Button>
+                      <Button
+                        testID={`repo-launch-orche-${group.factoryId}`}
+                        disabled={launchingFactoryId() !== null}
+                        onPress={() => openLaunchDraft(group)}
+                        class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1 disabled:opacity-40 ${FOCUS_RING}`}
+                      >
+                        <Text class="text-(length:--text-label) font-semibold text-ink">+ 新开工头</Text>
+                      </Button>
+                    </View>
+                  </View>
+                  {renderLaunchDraft(group)}
+                  {group.repos.length > 0 ? group.repos.map((repo) => renderRepoRow(repo)) : null}
+                </SettingsSection>
+              ))}
+
+              {projectGroups().unboundRepos.length > 0 ? (
+                <SettingsSection testID="repo-project-unbound">
+                  <View class="flex-row items-center gap-2 px-1">
+                    <Text class="text-(length:--text-heading) font-semibold text-ink">
+                      未关联项目的关联目录
+                    </Text>
+                    <Text class="text-(length:--text-label) text-ink-faint">
+                      {projectGroups().unboundRepos.length}
+                    </Text>
+                  </View>
+                  {projectGroups().unboundRepos.map((repo) => renderRepoRow(repo))}
+                </SettingsSection>
+              ) : null}
+
+              {allFactories().length === 0 || repos().length === 0 ? (
+                <View
+                  testID="repo-empty"
+                  class="min-h-14 items-center justify-center gap-2 rounded-(--radius-md) border border-edge bg-surface px-4 py-5"
+                >
+                  <FolderGlyph />
+                  {allFactories().length === 0 ? (
+                    <View testID="repo-empty-projects" class="items-center gap-1">
+                      <Text class="text-(length:--text-heading) font-semibold text-ink">还没有项目</Text>
+                      <Text class="text-(length:--text-label) text-ink-dim">
+                        先创建项目，再输入路径关联目录。
+                      </Text>
+                    </View>
+                  ) : (
+                    <View class="items-center gap-1">
+                      <Text class="text-(length:--text-heading) font-semibold text-ink">还没有关联目录</Text>
+                      <Text class="text-(length:--text-label) text-ink-dim">
+                        输入本机文件夹路径并确认关联，就可以把任务交给工头。
+                      </Text>
+                    </View>
+                  )}
+                </View>
+              ) : null}
+            </View>
           </Scroll>
         </View>
       ) : null}

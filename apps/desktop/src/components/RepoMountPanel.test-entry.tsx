@@ -80,6 +80,8 @@ function createRepoHub(): SingleProcessHub {
 const hub = createRepoHub();
 const open = signal(true);
 const boundFactory = signal<string | null>("factory-1");
+const detailMode = signal<boolean | undefined>(false);
+const factoriesOn = signal(true);
 
 mount(() => (
   <Window
@@ -98,10 +100,29 @@ mount(() => (
       <RepoMountPanel
         hub={hub}
         open={open()}
-        factories={[{ id: "factory-1", name: "一号工厂" }, { id: "factory-2", name: "二号工厂" }]}
-        selectedFactoryId={boundFactory()}
+        detailMode={detailMode()}
+        factories={
+          factoriesOn()
+            ? [{ id: "factory-1", name: "一号工厂" }, { id: "factory-2", name: "二号工厂" }]
+            : []
+        }
+        selectedFactoryId={factoriesOn() ? boundFactory() : null}
         onClose={() => open.set(false)}
       />
+      <View class="absolute bottom-1 left-1 z-50 flex-row gap-1 rounded-(--radius-sm) border border-edge bg-surface px-1 py-0.5">
+        <Button testID="repo-mode-page" onPress={() => detailMode.set(false)}>
+          <Text class="text-(length:--text-label) text-ink-dim">page</Text>
+        </Button>
+        <Button testID="repo-mode-detail" onPress={() => detailMode.set(true)}>
+          <Text class="text-(length:--text-label) text-ink-dim">detail</Text>
+        </Button>
+        <Button testID="repo-mode-legacy" onPress={() => detailMode.set(undefined)}>
+          <Text class="text-(length:--text-label) text-ink-dim">legacy</Text>
+        </Button>
+        <Button testID="repo-mode-no-projects" onPress={() => factoriesOn.set(false)}>
+          <Text class="text-(length:--text-label) text-ink-dim">empty</Text>
+        </Button>
+      </View>
     </View>
   </Window>
 ));

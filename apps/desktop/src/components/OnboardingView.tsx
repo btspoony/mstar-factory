@@ -1,7 +1,6 @@
 import {
   Canvas,
   Clipboard,
-  Path2D,
   Scroll,
   Text,
   View,
@@ -16,6 +15,10 @@ import { AgentsHub } from "agents-hub";
 import type { HarnessIconView } from "agents-hub";
 import { BrandMark } from "./BrandMark";
 import { FactoryScene } from "./FactoryScene";
+import { cachedPath, DecorativeGlyph, MiniIcon } from "./ui-primitives";
+// EngineSwitcher.tsx still imports these from here; drop the compat re-export once it
+// points at ./ui-primitives directly.
+export { DecorativeGlyph, MiniIcon };
 import { agentByEntry, agentName } from "../agents-hub-catalog";
 import { PERSISTENCE_ERROR, PERSISTENCE_GUIDE_TITLE } from "../agents-hub-engine";
 import type {
@@ -95,17 +98,6 @@ function transportLabelOf(entry: string): string {
   return agentByEntry(entry)?.transportLabel ?? "";
 }
 
-const PATH_CACHE = new Map<string, Path2D>();
-
-function cachedPath(d: string): Path2D {
-  let path = PATH_CACHE.get(d);
-  if (path === undefined) {
-    path = new Path2D(d);
-    PATH_CACHE.set(d, path);
-  }
-  return path;
-}
-
 function monogram(name: string): string {
   const words = name.match(/[A-Za-z0-9]+/g) ?? [];
   const first = words[0] ?? "?";
@@ -177,65 +169,6 @@ export function EngineBadgeMark(props: {
         cx.restore();
       }}
     />
-  );
-}
-
-const MINI_ICON_SIDE = 12;
-
-const MINI_ICON_PATHS = {
-  scan: "M20 10a8.2 8.2 0 0 0-14-4L3 9m0-5v5h5m-4 5a8.2 8.2 0 0 0 14 4l3-3m0 5v-5h-5",
-  catalog: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
-  next: "m9 6 6 6-6 6",
-  copy: "M8 8h12v13H8zM15 5V3H3v12h2",
-  laptop: "M4 16V5h16v11M2 18h20l-1 2H3z",
-  desk: "M4 5h16v12H4ZM2 20h20m-12 0h4",
-  info: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 11v6m0-10v.4",
-} as const;
-
-export type MiniIconName = keyof typeof MINI_ICON_PATHS;
-
-/** 12x12 token-only line icon ported from onboarding-p1.html `paths`. */
-export function MiniIcon(props: {
-  readonly name: MiniIconName;
-  readonly tone?: "ink" | "ink-dim";
-  readonly rotate?: number;
-  readonly testID?: string;
-}) {
-  const path = cachedPath(MINI_ICON_PATHS[props.name]);
-  return (
-    <Canvas
-      testID={props.testID}
-      accessibilityElementsHidden
-      style={{ width: MINI_ICON_SIDE, height: MINI_ICON_SIDE, pointerEvents: "none" }}
-      draw={(cx, box) => {
-        cx.save();
-        cx.scale(box.width / 24, box.height / 24);
-        if (props.rotate !== undefined) {
-          cx.translate(12, 12);
-          cx.rotate((props.rotate * Math.PI) / 180);
-          cx.translate(-12, -12);
-        }
-        cx.strokeStyle = token(props.tone ?? "ink-dim");
-        cx.lineWidth = 1.8;
-        cx.lineCap = "round";
-        cx.lineJoin = "round";
-        cx.stroke(path);
-        cx.restore();
-      }}
-    />
-  );
-}
-
-/** Decorative glyph kept out of the accessibility tree; pair it with readable state text. */
-export function DecorativeGlyph(props: {
-  readonly glyph: string;
-  readonly testID?: string;
-  readonly class?: string;
-}) {
-  return (
-    <Text testID={props.testID} accessibilityElementsHidden class={props.class}>
-      {props.glyph}
-    </Text>
   );
 }
 
