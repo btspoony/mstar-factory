@@ -2,7 +2,8 @@ import { Text, View, signal } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { MindcoreCandidateUiPort } from "../console-state-ports";
 import { stripMstarIntentBlock } from "../console-state-copy";
-import { DecorativeGlyph, SegmentedTabs, SettingsRow, SettingsSection } from "./RepoMountPanel";
+import { DecorativeGlyph } from "./ui-primitives";
+import { SegmentedTabs, SettingsRow, SettingsSection } from "./RepoMountPanel";
 
 export interface MemoryPanelScope {
   readonly id: string;

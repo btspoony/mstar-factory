@@ -1,4 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
+import { AGENT_CATALOG } from "../agents-hub-catalog";
 
 const ENTRY = "./WorkTemplatesView.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 920, height: 760 } as const;
@@ -278,6 +279,25 @@ test("all four role cards expose catalog engine pickers in Layer 1 and save foll
   expect(app.shows("id:templates-save-notice")).toBe(true);
   expect(app.enabled("id:templates-save-btn")).toBe(false);
   expect(app.shows("id:templates-undo-btn")).toBe(false);
+});
+
+test("team view engine picker follows the live agents-hub catalog", async () => {
+  const app = await ready();
+  const texts = app.texts();
+  for (const entry of ["omp", "codex", "claude", "dsh", "opencode", "pi"] as const) {
+    const meta = AGENT_CATALOG.find((item) => item.entry === entry);
+    expect(meta).toBeDefined();
+    const expected = entry === "dsh" ? "DSH" : meta!.name;
+    const slug =
+      entry === "dsh"
+        ? "dsh"
+        : expected
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-+|-+$/g, "");
+    expect(texts).toContain(expected);
+    expect(app.shows(`id:role-card-foreman-engine-${slug}`)).toBe(true);
+  }
 });
 
 test("undo restores the saved role engine through the existing role callbacks", async () => {

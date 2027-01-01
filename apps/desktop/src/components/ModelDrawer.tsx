@@ -6,7 +6,7 @@ import type {
   ExternalBrainProvider,
 } from "../../../../packages/hub/src/external-brain-port.ts";
 import { selectableModel, type CatalogTier, type ModelDrawerViewState } from "../model-catalog";
-import { MiniIcon } from "./RepoMountPanel";
+import { MiniIcon } from "./ui-primitives";
 
 interface ModelDrawerProps {
   readonly open: boolean;

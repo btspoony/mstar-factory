@@ -2,7 +2,7 @@ import { Scroll, Text, View, effect, keymap } from "nsh";
 import { Button } from "nsh/base";
 import type { ContextSegmentSummary } from "../console-state-v3";
 import { ModalScrim } from "./ModelDrawer";
-import { DecorativeGlyph } from "./RepoMountPanel";
+import { DecorativeGlyph } from "./ui-primitives";
 
 interface ContextHandoffModalProps {
   readonly open: boolean;

@@ -15,7 +15,8 @@ import {
   type HubUpdaterProps,
 } from "../readiness";
 import { LicenseNotice } from "./AppearanceSettings";
-import { DisclosureButton, SectionLabel, SettingsRow, SettingsSection, ToggleRow } from "./RepoMountPanel";
+import { DisclosureButton, ToggleRow } from "./ui-primitives";
+import { SectionLabel, SettingsRow, SettingsSection } from "./RepoMountPanel";
 
 export interface HubSettingsViewProps {
   readonly assistantName: string;

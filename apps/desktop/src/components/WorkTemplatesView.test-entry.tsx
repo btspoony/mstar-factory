@@ -1,6 +1,7 @@
 import { Text, View, mount, signal } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
+import { AGENT_CATALOG } from "../agents-hub-catalog";
 import type { WorkTemplateSnapshot } from "../console-state-ports";
 import {
   DEFAULT_ASSISTANT_NAME,
@@ -178,6 +179,7 @@ mount(() => (
       {activeTab() === "templates" && templatesVisible() ? (
         <WorkTemplatesView
           snapshot={snapshot()}
+          engineCatalog={AGENT_CATALOG}
           savedSnapshot={savedSnapshot()}
           saveNotice={saveNotice()}
           detailMode={detailMode()}
