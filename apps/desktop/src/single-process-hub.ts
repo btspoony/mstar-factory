@@ -2120,6 +2120,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let port: ExternalBrainPort | null = null;
   let closeBrain: (() => Promise<void>) | null = null;
   let disposed = false;
+  let mountFailure: string | null = null;
   let drained = false;
   let disposePromise: Promise<void> | null = null;
   let chiefSession: ExternalBrainSession | null = null;
@@ -3930,6 +3931,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     try {
       opened = await openDb();
     } catch (cause) {
+      mountFailure = "SINGLE_PROCESS_HUB_OPEN_FAILED";
       report("SINGLE_PROCESS_HUB_OPEN_FAILED: the Hub store could not be opened", cause);
       return;
     }
@@ -3949,6 +3951,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         brainPort = createAgentsHubBrainPort(native);
         closer = () => native.close();
       } catch (cause) {
+        mountFailure = "SINGLE_PROCESS_HUB_BRAIN_FAILED";
         report("SINGLE_PROCESS_HUB_BRAIN_FAILED: the brain could not be opened", cause);
         opened.close();
         return;
@@ -4035,6 +4038,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       closeBrain = closer;
       episodes = episodeService(opened, wrappedPort);
     } catch (cause) {
+      mountFailure = "SINGLE_PROCESS_HUB_MOUNT_FAILED";
       report("SINGLE_PROCESS_HUB_MOUNT_FAILED: the Hub runtime could not be mounted", cause);
       db = null;
       port = null;
@@ -6491,7 +6495,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       if (outboxPump !== null) total += 1;
       return total;
     },
-    whenReady: () => ready,
+    whenReady: () =>
+      ready.then(() => {
+        if (mountFailure !== null) throw new Error(mountFailure);
+      }),
     turnActive: () => episodes?.turnActive() ?? false,
     drain,
     resume,
@@ -7153,15 +7160,20 @@ export function createSingleProcessHub(options: Partial<SingleProcessHubOptions>
 }
 
 export function holdSingleProcessHub(options: Partial<SingleProcessHubOptions> = {}): () => void {
-  const { hub, ready } = build(options);
+  const { hub } = build(options);
   let released = false;
-  void ready.then(() => {
-    if (released) {
+  void hub
+    .whenReady()
+    .then(() => {
+      if (released) {
+        void hub.dispose();
+        return;
+      }
+      heldRuntime.add(hub);
+    })
+    .catch(() => {
       void hub.dispose();
-      return;
-    }
-    heldRuntime.add(hub);
-  });
+    });
   return () => {
     if (released) return;
     released = true;
