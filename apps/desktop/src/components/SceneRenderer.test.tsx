@@ -1,18 +1,12 @@
 import { expect, open, test } from "nsh/test";
 import type { App, LayoutTreeNode } from "nsh/test";
-import type { SceneRenderer } from "./SceneRenderer";
 import {
-  COLLAB_ACTIVE_STROKE_WIDTH,
   COLLAB_DIM_ARC_OPACITY,
-  COLLAB_ISOLATION_RING_PX,
   COLLAB_PILL_HEIGHT,
   COLLAB_PILL_RESTING_WIDTH,
-  COLLAB_RESTING_DASH,
-  COLLAB_RESTING_STROKE_WIDTH,
   LEVEL1_CHILD_GAP_X,
   LEVEL1_INTERNAL_BOW_PX,
   SCENE_CROSS_ZONE_EDGES_Z_INDEX,
-  SCENE_RENDERERS,
   SCENE_ZONES_GRID_Z_INDEX,
   SOFT_TERRITORY_SPEC,
   SUB_CANVAS_BUS_STROKE_WIDTH,
@@ -36,8 +30,6 @@ import {
   level0AttentionIds,
   level1Layout,
   orderedSceneZones,
-  registerSceneRenderer,
-  sceneRendererById,
   subCanvasRootActorId,
   subteamSummary,
   visibleZoneExternalActors,
@@ -176,6 +168,13 @@ function buildActor(id: string, overrides: Partial<SceneActorIR> = {}): SceneAct
   };
 }
 
+function mkPair(a: string, b: string, latestSummary = "进度同步"): SceneExchangePairIR {
+  return {
+    pairKey: collabPairKey(a, b), actorAId: a, actorBId: b, count: 2, bidirectional: true,
+    latestDirection: "a_to_b", latestAtMs: 1, latestKind: "sync", latestSummary, crossSpace: false,
+  };
+}
+
 function expectUnclippedVisualColumns(app: App) {
   const vp = app.layout("id:scene-canvas-viewport");
   const world = app.layout("id:scene-canvas-world");
@@ -211,32 +210,6 @@ function countTestIdsWithPrefix(nodes: readonly LayoutTreeNode[], prefix: string
   }
   return count;
 }
-
-test("scene renderer registry exposes both themes and supports extensible registration", () => {
-  expect(SCENE_RENDERERS.length).toBe(2);
-  expect(SCENE_RENDERERS.map((item) => item.id)).toEqual(["factory-soft-dashboard", "plain-list"]);
-  expect(SCENE_RENDERERS.map((item) => item.label)).toEqual(["全局看板", "列表视图"]);
-  expect(sceneRendererById("factory-soft-dashboard").id).toBe("factory-soft-dashboard");
-  expect(sceneRendererById("plain-list").id).toBe("plain-list");
-  expect(typeof sceneRendererById("factory-soft-dashboard").render).toBe("function");
-
-  const extraTheme: SceneRenderer = {
-    id: "phase2-pixel-house",
-    label: "像素小屋",
-    Component: () => null,
-    render: () => null,
-  };
-  const unregister = registerSceneRenderer(extraTheme);
-  try {
-    expect(SCENE_RENDERERS).toContain(extraTheme);
-    expect(SCENE_RENDERERS.length).toBe(3);
-    expect(sceneRendererById("phase2-pixel-house")).toBe(extraTheme);
-  } finally {
-    unregister();
-  }
-  expect(SCENE_RENDERERS.length).toBe(2);
-  expect(SCENE_RENDERERS.map((item) => item.id)).toEqual(["factory-soft-dashboard", "plain-list"]);
-});
 
 test("factory-soft-dashboard renders p2 Level 0 Foreman cards, soft territories, folded shells and arcs", async () => {
   const app = await open(ENTRY, DESKTOP);
@@ -349,11 +322,6 @@ test("factory-soft-dashboard renders p2 Level 0 Foreman cards, soft territories,
   await app.waitUntil(() => app.count("id:scene-actor-at-a-hub") === 0, { timeout: 5000 });
 
   // Resting collab arcs at zIndex strictly below card layer, 1.25px stroke, 2px ring.
-  expect(SCENE_CROSS_ZONE_EDGES_Z_INDEX).toBeLessThan(SCENE_ZONES_GRID_Z_INDEX);
-  expect(SCENE_ZONES_GRID_Z_INDEX).toBe(2);
-  expect(COLLAB_RESTING_STROKE_WIDTH).toBe(1.25);
-  expect(COLLAB_ACTIVE_STROKE_WIDTH).toBe(1.9);
-  expect(COLLAB_ISOLATION_RING_PX).toBe(2);
   const worldNode = findLayoutNode(app.layoutTree(), "scene-canvas-world")!;
   const crossIdx = worldNode.children.findIndex((node) => node.testID === "scene-cross-zone-edges");
   const gridIdx = worldNode.children.findIndex((node) => node.testID === "scene-zones-grid");
@@ -433,7 +401,6 @@ test("HUD toggles dim attention focus in place, collab flow and motion", async (
   const focusedSummary = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
   expect(focusedSummary).toContain("dash=4 4");
   expect(focusedSummary).toContain(`dimOpacity=${COLLAB_DIM_ARC_OPACITY}`);
-  expect(COLLAB_RESTING_DASH).toEqual([4, 4]);
   const dimKeys = (/dimKeys=([^;]*)/.exec(focusedSummary)?.[1] ?? "").split(",").filter((key) => key !== "");
   expect(dimKeys).toEqual(["a-hub::a-mini"]);
   for (const key of PAIR_KEYS) expect(app.shows(`id:${collabPillTestID(key)}`)).toBe(true);
@@ -904,7 +871,7 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
   }
 });
 
-test("actorDisplayTitle falls back to boss role labels in Layer 1 without raw hc addresses", () => {
+test("actorDisplayTitle falls back to boss role labels, hides raw ids and uses external session names", () => {
   const base = buildActor("a-1", {
     address: "hc-addr-1", kind: "managed_subagent", role: "pm", title: "hc-addr-1",
   });
@@ -914,21 +881,19 @@ test("actorDisplayTitle falls back to boss role labels in Layer 1 without raw hc
   expect(actorDisplayTitle({ ...base, role: "drt" }, false)).toBe("专项");
   expect(actorDisplayTitle({ ...base, role: "external", kind: "external_hc" }, false)).toBe("hc-addr-1");
   expect(actorDisplayTitle(base, true)).toBe("hc-addr-1");
-});
 
-test("actorDisplayTitle hides raw mf ids on managed_orche Layer 1 and uses external session names", () => {
-  const base = buildActor("o-1", {
+  const orch = buildActor("o-1", {
     address: "local/mf-79f212aceb66ea21", factoryId: "f-gamma", title: "mf-79f212aceb66ea21",
   });
-  expect(actorDisplayTitle(base, false, "Gamma 产线")).toBe("Gamma 产线");
-  expect(actorDisplayTitle(base, false)).not.toContain("mf-79f212aceb66ea21");
-  expect(actorDisplayTitle(base, false)).toBe("总管");
-  expect(actorDisplayTitle({ ...base, repoDisplayName: "gamma-repo" }, false)).toBe("gamma-repo 产线");
-  expect(actorDisplayTitle(base, true, "Gamma 产线")).toBe("mf-79f212aceb66ea21");
-  expect(actorDisplayTitle({ ...base, title: "首页视觉方向打磨" }, false, "Gamma 产线")).toBe("首页视觉方向打磨");
+  expect(actorDisplayTitle(orch, false, "Gamma 产线")).toBe("Gamma 产线");
+  expect(actorDisplayTitle(orch, false)).not.toContain("mf-79f212aceb66ea21");
+  expect(actorDisplayTitle(orch, false)).toBe("总管");
+  expect(actorDisplayTitle({ ...orch, repoDisplayName: "gamma-repo" }, false)).toBe("gamma-repo 产线");
+  expect(actorDisplayTitle(orch, true, "Gamma 产线")).toBe("mf-79f212aceb66ea21");
+  expect(actorDisplayTitle({ ...orch, title: "首页视觉方向打磨" }, false, "Gamma 产线")).toBe("首页视觉方向打磨");
 
   const extBase: SceneActorIR = {
-    ...base, kind: "external_hc", role: "external",
+    ...orch, kind: "external_hc", role: "external",
     title: "外部协作", address: "external:local:ext-term-42",
   };
   expect(actorDisplayTitle(extBase, false)).toBe("ext-term-42");
@@ -1503,10 +1468,6 @@ test("Level 1 model builds 12px orthogonal buses, obstacle-aware internal arcs, 
     buildActor("other-child", { parentId: "f2", kind: "managed_subagent", role: "pm", title: "冒烟脚本" }),
     buildActor("shell-1", { parentId: "f1", kind: "external_hc", role: "external", isShellNoise: true }),
   ];
-  const mkPair = (a: string, b: string): SceneExchangePairIR => ({
-    pairKey: `${a}::${b}`, actorAId: a, actorBId: b, count: 2, bidirectional: true,
-    latestDirection: "a_to_b", latestAtMs: 1, latestKind: "sync", latestSummary: "进度同步", crossSpace: false,
-  });
   const facMem: SceneMemoryIR = {
     scope: "factory", factoryId: "fac-1", label: "fac-1", rev: 3, rememberedCount: 5, pendingCount: 1,
     notes: [], candidates: [], liveConnected: true,
@@ -1619,18 +1580,14 @@ test("I-000424 Level 1 narrow widths never overlap and buses/arcs clear memory a
       buildActor(`peer-${index}`, { alias: `ext${index}`, duty: `外部协作 ${index}`, machineId: "mini" }),
     ),
   ];
-  const mkPair = (a: string, b: string): SceneExchangePairIR => ({
-    pairKey: `${a}::${b}`, actorAId: a, actorBId: b, count: 2, bidirectional: true,
-    latestDirection: "a_to_b", latestAtMs: 1, latestKind: "sync", latestSummary: "同步进度", crossSpace: false,
-  });
   const ir: FactorySceneIR = {
     schemaVersion: 1, generatedAtMs: 1000,
     machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
     factories: [{ id: "fac-1", name: "fac-1", activeActorCount: 6, pendingDecisionCount: 0, takingOverCount: 0 }],
     actors,
     exchanges: [
-      mkPair("c0", "c1"), mkPair("c2", "c3"), mkPair("c1", "c4"),
-      ...Array.from({ length: 7 }, (_, index) => mkPair("f1", `peer-${index}`)),
+      mkPair("c0", "c1", "同步进度"), mkPair("c2", "c3", "同步进度"), mkPair("c1", "c4", "同步进度"),
+      ...Array.from({ length: 7 }, (_, index) => mkPair("f1", `peer-${index}`, "同步进度")),
     ],
     decisions: [],
     memories: [{

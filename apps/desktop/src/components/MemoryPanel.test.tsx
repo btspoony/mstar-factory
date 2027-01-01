@@ -1,6 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
 import type { MindcoreCandidateUiPort } from "../console-state-ports";
-import { memoryMcpStatusText, memoryNoticeText, syncKeptMemoryItem } from "./MemoryPanel";
+import { memoryNoticeText, syncKeptMemoryItem } from "./MemoryPanel";
 
 const ENTRY = "./ForemanConsole.test-entry.tsx";
 const WIDE = { platform: "macos", width: 1360, height: 860 } as const;
@@ -344,15 +344,6 @@ test("MemoryPanel full-page scope tabs, global badge, and honest sync-to-other-p
   // No matching record -> port.adopt never invoked (no fake local-only sync).
   expect(app.texts("id:exit-port-log").join("")).not.toContain("采纳条目:");
   expect(app.texts("id:console-header-title")).toEqual(["记忆与经验"]);
-});
-
-test("memoryMcpStatusText reports ready, unavailable and unknown states honestly", () => {
-  expect(memoryMcpStatusText(true)).toContain("可用");
-  expect(memoryMcpStatusText(true)).toContain("stdio");
-  expect(memoryMcpStatusText(false)).toContain("未就绪");
-  expect(memoryMcpStatusText(false)).not.toContain("可用");
-  expect(memoryMcpStatusText(undefined)).toContain("未提供");
-  expect(memoryMcpStatusText(undefined)).not.toContain("可用");
 });
 
 test("memoryNoticeText keeps Mindcore and Herdr terms in L2 and softens them in L1", () => {

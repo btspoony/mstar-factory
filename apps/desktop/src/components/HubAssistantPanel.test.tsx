@@ -1,6 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
 import { findForbiddenUiCopy, l2FeedbackFromAcknowledgeResult, projectUnifiedL2Cards } from "../console-state-v3";
-import * as HubAssistantPanelModule from "./HubAssistantPanel";
+import { insertMentionAt } from "./HubAssistantPanel";
 
 const ENTRY = "./HubAssistantPanel.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 520, height: 760 } as const;
@@ -44,6 +44,19 @@ function candidateInsideMenu(app: App, testID: string): boolean {
     item.y >= menu.y - 1 &&
     item.y + item.height <= menu.y + menu.height + 1
   );
+}
+
+async function openMentionMenu(app: App) {
+  await app.press("id:probe-focus-composer");
+  await app.paste("id:hub-composer-input", { text: "@" });
+  await app.waitUntil(() => app.shows("id:hub-mention-menu"), { timeout: 10000 });
+}
+
+async function confirmL2(app: App, cardId: string, optionId: string) {
+  await app.press(`id:l2-option-${cardId}-${optionId}`);
+  await app.waitUntil(() => app.enabled(`id:l2-confirm-${cardId}`), { timeout: 10000 });
+  await app.press(`id:l2-confirm-${cardId}`);
+  await app.waitUntil(() => app.shows(`id:l2-record-${cardId}`), { timeout: 10000 });
 }
 
 test("renders single persistent thread with no New Chat action and Layer 1 boss copy", async () => {
@@ -174,10 +187,7 @@ test("L2DecisionCard enforces zero preselection and boss sync copy, then expert 
   });
   expect(app.texts()).toContain("等待选择");
 
-  await app.press("id:l2-option-card-ci-merge");
-  await app.waitUntil(() => app.enabled("id:l2-confirm-card-ci"), { timeout: 10000 });
-  await app.press("id:l2-confirm-card-ci");
-  await app.waitUntil(() => app.shows("id:l2-record-card-ci"), { timeout: 10000 });
+  await confirmL2(app, "card-ci", "merge");
   expect(app.texts()).toContain("✓ 已记录拍板");
   expect(app.texts().join("\n")).toContain("本次选择已记录在当前会话。");
   expect(app.texts().join("\n")).not.toContain("MStar View");
@@ -186,10 +196,7 @@ test("L2DecisionCard enforces zero preselection and boss sync copy, then expert 
   await app.waitUntil(() => app.texts().includes("detail:on"), { timeout: 10000 });
   expect(app.texts().join("\n")).toContain("MStar View 同步桥接尚未接入");
 
-  await app.press("id:l2-option-card-perm-allow");
-  await app.waitUntil(() => app.enabled("id:l2-confirm-card-perm"), { timeout: 10000 });
-  await app.press("id:l2-confirm-card-perm");
-  await app.waitUntil(() => app.shows("id:l2-record-card-perm"), { timeout: 10000 });
+  await confirmL2(app, "card-perm", "allow");
   expect(app.texts().join("\n")).toContain("已记录至 owner-decisions.md，与浏览器 MStar View 同步。");
 
   await app.press("id:l2-jump-card-ci");
@@ -266,9 +273,7 @@ test("@ autocomplete lists candidate fields and supports ArrowDown/ArrowUp/Enter
   const app = await ready();
   expect(app.shows("id:hub-mention-menu")).toBe(false);
 
-  await app.press("id:probe-focus-composer");
-  await app.paste("id:hub-composer-input", { text: "@" });
-  await app.waitUntil(() => app.shows("id:hub-mention-menu"), { timeout: 10000 });
+  await openMentionMenu(app);
 
   for (const alias of ["factory-ui", "mini-runner", "guest-shell", "ops-lead"]) {
     expect(app.shows(`id:mention-candidate-${alias}`)).toBe(true);
@@ -352,17 +357,12 @@ test("@ autocomplete lists candidate fields and supports ArrowDown/ArrowUp/Enter
 test("@mention insertion keeps the caret at the token position instead of value.length", () => {
   // Headless Input has no caret-move API, so the insertion contract is asserted directly:
   // accepting or typing a mention must preserve the suffix and return the token caret.
-  const insertMentionAt = (HubAssistantPanelModule as unknown as Record<string, unknown>)["insertMentionAt"] as
-    | ((draft: string, cursor: number, alias: string) => { readonly text: string; readonly cursor: number })
-    | undefined;
-  expect(typeof insertMentionAt).toBe("function");
-
-  const first = insertMentionAt!("请检查 @fa 再继续", 7, "factory-ui");
+  const first = insertMentionAt("请检查 @fa 再继续", 7, "factory-ui");
   expect(first.text).toBe("请检查 @factory-ui  再继续");
   expect(first.cursor).toBe(16);
   expect(first.cursor).toBeLessThan(first.text.length);
 
-  const second = insertMentionAt!("请检查 @factory-ui  @mi 再继续", 21, "mini-runner");
+  const second = insertMentionAt("请检查 @factory-ui  @mi 再继续", 21, "mini-runner");
   expect(second.text).toBe("请检查 @factory-ui  @mini-runner  再继续");
   expect(second.cursor).toBe(31);
   expect(second.cursor).toBeLessThan(second.text.length);
@@ -370,9 +370,7 @@ test("@mention insertion keeps the caret at the token position instead of value.
 
 test("mention menu scrolls and keeps the 7th candidate vps-relay visible for pointer selection", async () => {
   const app = await ready();
-  await app.press("id:probe-focus-composer");
-  await app.paste("id:hub-composer-input", { text: "@" });
-  await app.waitUntil(() => app.shows("id:hub-mention-menu"), { timeout: 10000 });
+  await openMentionMenu(app);
 
   for (const alias of [
     "factory-ui",
@@ -482,16 +480,10 @@ test("L2 pending count matches open cards through zero-preselection confirm and 
   expect(app.enabled("id:l2-confirm-card-ci")).toBe(false);
   expect(app.enabled("id:l2-confirm-card-perm")).toBe(false);
 
-  await app.press("id:l2-option-card-ci-merge");
-  await app.waitUntil(() => app.enabled("id:l2-confirm-card-ci"), { timeout: 10000 });
-  await app.press("id:l2-confirm-card-ci");
-  await app.waitUntil(() => app.shows("id:l2-record-card-ci"), { timeout: 10000 });
+  await confirmL2(app, "card-ci", "merge");
   await app.waitUntil(() => app.texts("id:l2-pending-count")[0] === "1 项待拍板", { timeout: 10000 });
-  await app.press("id:l2-option-card-perm-deny");
-  await app.waitUntil(() => app.enabled("id:l2-confirm-card-perm"), { timeout: 10000 });
-  await app.press("id:l2-confirm-card-perm");
+  await confirmL2(app, "card-perm", "deny");
   await app.waitUntil(() => !app.shows("id:l2-pending-count"), { timeout: 10000 });
-  await app.waitUntil(() => app.shows("id:l2-record-card-perm"), { timeout: 10000 });
 
   await app.press("id:probe-same-minute");
   await app.waitUntil(() => app.texts("id:l2-pending-count")[0] === "2 项待拍板", { timeout: 10000 });

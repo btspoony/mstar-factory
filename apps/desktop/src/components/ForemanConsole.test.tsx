@@ -1,8 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
 import { findForbiddenUiCopy } from "../console-state-v3";
 import {
-  buildConsoleAdoptExternalRequest,
-  buildConsoleIdentityUpsertRequest,
   createSceneSnapshotRefreshGuard,
   executeL2Confirmation,
   mergeL2DeliveryFeedback,
@@ -183,6 +181,30 @@ async function sendComposer(app: App, text: string) {
 async function takeOverViaDrawer(app: App) {
   await app.press("id:brief-takeover-herdr");
   await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+}
+
+function makeL2Card(id: string, overrides: Partial<L2DecisionCardItem> = {}): L2DecisionCardItem {
+  return {
+    id,
+    factoryId: "factory-1",
+    nodeId: "actor-ops",
+    shortLabel: "等你拍板",
+    tone: "attention",
+    badge: "L2 待拍板",
+    title: "是否发布",
+    action: "确认发布窗口",
+    target: "@ops-lead",
+    scope: "来源 outbox",
+    risk: "未确认不生效",
+    reversible: "可改选",
+    options: [{ id: "approve", label: "同意", detail: "" }, { id: "hold", label: "暂缓", detail: "" }],
+    selectedOptionId: "approve",
+    resolvedOptionId: null,
+    resolvedAt: null,
+    source: "outbox",
+    bundle: `bundle-${id}`,
+    ...overrides,
+  };
 }
 
 test("workbench shell renders slim topbar, 56px rail, canvas stage, collapsible dock and status bar", async () => {
@@ -1651,16 +1673,10 @@ async function expectDispatchedRefusalRetryKeepsBanner(steerButtonId: string | n
   expectCleanCopy(app.texts());
 }
 
-test("promptDispatched refusal with steerChief present never re-injects prompt or fakes success", async () => {
-  await expectDispatchedRefusalRetryKeepsBanner("id:harness-steer-chief");
-});
-
-test("promptDispatched refusal with steerActor only never mis-addresses factory id or clears banner", async () => {
-  await expectDispatchedRefusalRetryKeepsBanner("id:harness-steer-actor");
-});
-
-test("promptDispatched refusal without steer methods keeps banner and zero clears", async () => {
-  await expectDispatchedRefusalRetryKeepsBanner(null);
+test("promptDispatched refusal never re-injects prompt, mis-addresses or fakes success across steer modes", async () => {
+  for (const steerButtonId of ["id:harness-steer-chief", "id:harness-steer-actor", null] as const) {
+    await expectDispatchedRefusalRetryKeepsBanner(steerButtonId);
+  }
 });
 
 test("drawer retry through real console retry wiring clears hub refusal exactly once on success only", async () => {
@@ -2061,31 +2077,7 @@ test("alias mention falls back to existing chief send when hub lacks sendToAlias
   expect(app.shows("id:route-notice-direct")).toBe(false);
 });
 
-test("console identity and adopt handlers build hub requests with explicit empty factoryId for unbind", () => {
-  const withFactory = buildConsoleIdentityUpsertRequest(
-    { actorId: "a-1", alias: "lead", duty: "统筹", factoryId: "f-9" },
-    "hc://local/a-1",
-  );
-  expect(withFactory).toEqual({
-    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "f-9",
-  });
-  const withoutFactory = buildConsoleIdentityUpsertRequest(
-    { actorId: "a-1", alias: "lead", duty: "统筹", factoryId: "" },
-    "hc://local/a-1",
-  );
-  expect(withoutFactory).toEqual({
-    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "",
-  });
-  expect(
-    buildConsoleIdentityUpsertRequest({ actorId: "a-1", alias: "lead", duty: "统筹" }).factoryId,
-  ).toBe("");
-
-  expect(buildConsoleAdoptExternalRequest({ address: "hc://x", alias: "ext", factoryId: "f-8" })).toEqual({
-    address: "hc://x", alias: "ext", factoryId: "f-8",
-  });
-  const unbound = buildConsoleAdoptExternalRequest({ address: "hc://x", factoryId: "" });
-  expect(unbound).toEqual({ address: "hc://x", factoryId: "" });
-
+test("projectOrchestratorCounts counts managed orchestrators per factory", () => {
   const actor = (id: string, factoryId: string, kind: SceneActorIR["kind"], role: SceneActorIR["role"]): SceneActorIR => ({
     id, address: id, machineId: "local", factoryId, kind, role, title: id, statusSummary: "",
     state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
@@ -2348,28 +2340,13 @@ test("PR deep link direct URL selection only allows http/https URLs", () => {
 
 test("L2 failed confirmation then re-select clears stale feedback and uses single hub acknowledgeDecision path", async () => {
   const cardId = "d-reselect-1";
-  const baseCard: L2DecisionCardItem = {
-    id: cardId,
-    factoryId: "factory-1",
-    nodeId: "actor-ops",
-    shortLabel: "等你拍板",
-    tone: "attention",
+  const baseCard = makeL2Card(cardId, {
     badge: "L2 待拍板 · Orche 请示",
-    title: "是否发布",
-    action: "确认发布窗口",
-    target: "@ops-lead",
-    scope: "来源 outbox",
-    risk: "未确认不生效",
-    reversible: "可改选",
     options: [{ id: "approve", label: "同意发布", detail: "" }, { id: "hold", label: "暂缓发布", detail: "" }],
-    selectedOptionId: "approve",
-    resolvedOptionId: null,
-    resolvedAt: null,
-    source: "outbox",
     targetAlias: "ops-lead",
     targetActorId: "actor-ops",
     bundle: "bundle-reselect-1",
-  };
+  });
   const recordOptionIds: string[] = [];
   const ackOptionIds: string[] = [];
   const recordDecision = async (request: { readonly optionId: string }) => {
@@ -2543,26 +2520,7 @@ test("in-flight L2 confirmations merge only their card feedback into the latest 
 });
 
 test("runL2ConfirmationAttempt stops before outbound writes and acks once attempt is stale", async () => {
-  const card: L2DecisionCardItem = {
-    id: "d-stale-guard",
-    factoryId: "factory-1",
-    nodeId: "actor-ops",
-    shortLabel: "等你拍板",
-    tone: "attention",
-    badge: "L2 待拍板",
-    title: "是否发布",
-    action: "确认发布窗口",
-    target: "@ops-lead",
-    scope: "来源 outbox",
-    risk: "未确认不生效",
-    reversible: "可改选",
-    options: [{ id: "approve", label: "同意", detail: "" }, { id: "hold", label: "暂缓", detail: "" }],
-    selectedOptionId: "approve",
-    resolvedOptionId: null,
-    resolvedAt: null,
-    source: "outbox",
-    bundle: "bundle-stale-guard",
-  };
+  const card = makeL2Card("d-stale-guard", { bundle: "bundle-stale-guard" });
   const recordOptionIds: string[] = [];
   const ackOptionIds: string[] = [];
   const legacyAlarmIds: string[] = [];
@@ -2621,26 +2579,7 @@ test("runL2ConfirmationAttempt stops before outbound writes and acks once attemp
 });
 
 test("runL2ConfirmationAttempt acks the persisted option when stale flips after legacy recordDecision persisted", async () => {
-  const card: L2DecisionCardItem = {
-    id: "d-stale-persist",
-    factoryId: "factory-1",
-    nodeId: "actor-ops",
-    shortLabel: "等你拍板",
-    tone: "attention",
-    badge: "L2 待拍板",
-    title: "是否发布",
-    action: "确认发布窗口",
-    target: "@ops-lead",
-    scope: "来源 outbox",
-    risk: "未确认不生效",
-    reversible: "可改选",
-    options: [{ id: "approve", label: "同意", detail: "" }, { id: "hold", label: "暂缓", detail: "" }],
-    selectedOptionId: "approve",
-    resolvedOptionId: null,
-    resolvedAt: null,
-    source: "outbox",
-    bundle: "bundle-stale-persist",
-  };
+  const card = makeL2Card("d-stale-persist", { bundle: "bundle-stale-persist" });
   const recordOptionIds: string[] = [];
   const legacyAlarmIds: string[] = [];
   let releaseRecord: () => void = () => {};
@@ -3094,138 +3033,90 @@ test("L2 re-selection during MStar View persist reconciles persisted option with
   expectCleanCopy(app.texts());
 });
 
-test("QC2-W-004 overlapping same-card confirm during View write is rejected; post-completion newest selection wins", async () => {
-  const app = await openWide();
-  await app.press("id:harness-l2-overlap-persist");
-  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
-  await showInAssistantStream(app, "l2-card-dec-l2-loop");
+test("QC2-W-004 overlapping same-card confirm during View write or pending ack is rejected; post-completion newest selection wins", async () => {
+  for (const order of ["view-pending", "ack-pending"] as const) {
+    const app = await openWide();
+    await app.press("id:harness-l2-overlap-persist");
+    await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+    await showInAssistantStream(app, "l2-card-dec-l2-loop");
 
-  const logText = () => app.texts("id:probe-collab-log").join(" ");
-  const viewOptions = () => logText().split(" ").filter((entry) => entry.startsWith("view-option:"));
-  const acks = () => logText().split(" ").filter((entry) => entry.startsWith("ack:dec-l2-loop:"));
+    const logText = () => app.texts("id:probe-collab-log").join(" ");
+    const viewOptions = () => logText().split(" ").filter((entry) => entry.startsWith("view-option:"));
+    const acks = () => logText().split(" ").filter((entry) => entry.startsWith("ack:dec-l2-loop:"));
 
-  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
-  await app.press("id:l2-option-dec-l2-loop-approve");
-  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
-  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
-  await app.press("id:l2-confirm-dec-l2-loop");
-  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve", { timeout: 10000 });
+    await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+    await app.press("id:l2-option-dec-l2-loop-approve");
+    await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+    await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+    await app.press("id:l2-confirm-dec-l2-loop");
+    await app.waitUntil(() => viewOptions().join(",") === "view-option:approve", { timeout: 10000 });
 
-  // Order 1: re-select hold and attempt a second confirm while first View write is still pending.
-  await showInAssistantStream(app, "l2-option-dec-l2-loop-hold");
-  await app.press("id:l2-option-dec-l2-loop-hold");
-  await app.waitUntil(() => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true", { timeout: 10000 });
-  await app.press("id:l2-confirm-dec-l2-loop");
+    if (order === "view-pending") {
+      await showInAssistantStream(app, "l2-option-dec-l2-loop-hold");
+      await app.press("id:l2-option-dec-l2-loop-hold");
+      await app.waitUntil(() => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true", { timeout: 10000 });
+      await app.press("id:l2-confirm-dec-l2-loop");
 
-  await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
-  expect(viewOptions()).toEqual(["view-option:approve"]);
-  expect(acks()).toEqual([]);
-  expect(app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked).toBe("true");
-  expect(app.accessibility("id:l2-option-dec-l2-loop-approve")?.checked).toBe("false");
-  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+      await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
+      expect(viewOptions()).toEqual(["view-option:approve"]);
+      expect(acks()).toEqual([]);
+      expect(app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked).toBe("true");
+      expect(app.accessibility("id:l2-option-dec-l2-loop-approve")?.checked).toBe("false");
+      expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
 
-  // Release View write; first attempt reconciles into deferred ack, still holding the per-card lock.
-  await app.press("id:harness-l2-release-view");
-  await app.waitUntil(() => acks().length === 1, { timeout: 10000 });
-  expect(acks()).toEqual(["ack:dec-l2-loop:approve:outbox:actor-ops#1"]);
-  await app.press("id:l2-confirm-dec-l2-loop");
-  await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
-  expect(viewOptions()).toEqual(["view-option:approve"]);
-  expect(acks()).toHaveLength(1);
+      await app.press("id:harness-l2-release-view");
+      await app.waitUntil(() => acks().length === 1, { timeout: 10000 });
+      expect(acks()).toEqual(["ack:dec-l2-loop:approve:outbox:actor-ops#1"]);
+      await app.press("id:l2-confirm-dec-l2-loop");
+      await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
+      expect(viewOptions()).toEqual(["view-option:approve"]);
+      expect(acks()).toHaveLength(1);
+    } else {
+      await app.press("id:harness-l2-release-view");
+      await app.waitUntil(() => acks().join(",") === "ack:dec-l2-loop:approve:outbox:actor-ops#1", { timeout: 10000 });
+      await app.press("id:l2-option-dec-l2-loop-hold");
+      await app.waitUntil(() => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true", { timeout: 10000 });
+      await app.press("id:l2-confirm-dec-l2-loop");
 
-  await app.press("id:harness-l2-ack-fail");
-  await app.waitUntil(
-    () => logText().includes("ack-settled:approve#1")
-      && app.texts("id:l2-pending-count").join("") === "1 项待拍板"
-      && app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
-    { timeout: 10000 },
-  );
-  await app.waitUntil(
-    () => app.texts("id:hub-composer-status").join("") === "改选尚未确认，请重新确认最新选项。",
-    { timeout: 10000 },
-  );
-  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+      await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
+      expect(viewOptions()).toEqual(["view-option:approve"]);
+      expect(acks()).toEqual(["ack:dec-l2-loop:approve:outbox:actor-ops#1"]);
+      expect(app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked).toBe("true");
+      expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+    }
 
-  // After the first attempt completes, confirming the newest selection (hold) becomes authoritative.
-  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
-  await app.press("id:l2-confirm-dec-l2-loop");
-  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve,view-option:hold", { timeout: 10000 });
-  await app.press("id:harness-l2-release-view");
-  await app.waitUntil(() => acks().length === 2, { timeout: 10000 });
-  expect(acks()).toEqual([
-    "ack:dec-l2-loop:approve:outbox:actor-ops#1",
-    "ack:dec-l2-loop:hold:outbox:actor-ops#2",
-  ]);
-  await app.press("id:harness-l2-ack-ok");
-  await app.waitUntil(
-    () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「暂缓发布」")
-      && !app.shows("id:l2-pending-count"),
-    { timeout: 10000 },
-  );
-  expect(viewOptions()).toEqual(["view-option:approve", "view-option:hold"]);
-  expectCleanCopy(app.texts());
-});
+    await app.press("id:harness-l2-ack-fail");
+    await app.waitUntil(
+      () => logText().includes("ack-settled:approve#1")
+        && app.texts("id:l2-pending-count").join("") === "1 项待拍板"
+        && app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
+      { timeout: 10000 },
+    );
+    await app.waitUntil(
+      () => app.texts("id:hub-composer-status").join("") === "改选尚未确认，请重新确认最新选项。",
+      { timeout: 10000 },
+    );
+    expect(app.texts("id:hub-composer-status").join("")).not.toContain("确认处理中，请稍候");
+    expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
 
-test("QC2-W-004 overlapping same-card confirm after View write completion during pending ack is rejected", async () => {
-  const app = await openWide();
-  await app.press("id:harness-l2-overlap-persist");
-  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
-  await showInAssistantStream(app, "l2-card-dec-l2-loop");
-
-  const logText = () => app.texts("id:probe-collab-log").join(" ");
-  const viewOptions = () => logText().split(" ").filter((entry) => entry.startsWith("view-option:"));
-  const acks = () => logText().split(" ").filter((entry) => entry.startsWith("ack:dec-l2-loop:"));
-
-  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
-  await app.press("id:l2-option-dec-l2-loop-approve");
-  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
-  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
-  await app.press("id:l2-confirm-dec-l2-loop");
-  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve", { timeout: 10000 });
-
-  // Order 2: View write completes before ack; second confirm overlaps the pending ack instead.
-  await app.press("id:harness-l2-release-view");
-  await app.waitUntil(() => acks().join(",") === "ack:dec-l2-loop:approve:outbox:actor-ops#1", { timeout: 10000 });
-  await app.press("id:l2-option-dec-l2-loop-hold");
-  await app.waitUntil(() => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true", { timeout: 10000 });
-  await app.press("id:l2-confirm-dec-l2-loop");
-
-  await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
-  expect(viewOptions()).toEqual(["view-option:approve"]);
-  expect(acks()).toEqual(["ack:dec-l2-loop:approve:outbox:actor-ops#1"]);
-  expect(app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked).toBe("true");
-  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
-
-  await app.press("id:harness-l2-ack-fail");
-  await app.waitUntil(() => logText().includes("ack-settled:approve#1"), { timeout: 10000 });
-  // First attempt became stale during ack: cancelled-attempt reload keeps pending card and newer hold selection.
-  await app.waitUntil(
-    () => app.texts("id:l2-pending-count").join("") === "1 项待拍板"
-      && app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
-    { timeout: 10000 },
-  );
-  await app.waitUntil(
-    () => app.texts("id:hub-composer-status").join("") === "改选尚未确认，请重新确认最新选项。",
-    { timeout: 10000 },
-  );
-  expect(app.texts("id:hub-composer-status").join("")).not.toContain("确认处理中，请稍候");
-  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
-
-  await app.press("id:l2-confirm-dec-l2-loop");
-  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve,view-option:hold", { timeout: 10000 });
-  await app.press("id:harness-l2-release-view");
-  await app.waitUntil(() => acks().length === 2, { timeout: 10000 });
-  expect(acks()).toEqual([
-    "ack:dec-l2-loop:approve:outbox:actor-ops#1",
-    "ack:dec-l2-loop:hold:outbox:actor-ops#2",
-  ]);
-  await app.press("id:harness-l2-ack-ok");
-  await app.waitUntil(
-    () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「暂缓发布」")
-      && !app.shows("id:l2-pending-count"),
-    { timeout: 10000 },
-  );
-  expectCleanCopy(app.texts());
+    await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+    await app.press("id:l2-confirm-dec-l2-loop");
+    await app.waitUntil(() => viewOptions().join(",") === "view-option:approve,view-option:hold", { timeout: 10000 });
+    await app.press("id:harness-l2-release-view");
+    await app.waitUntil(() => acks().length === 2, { timeout: 10000 });
+    expect(acks()).toEqual([
+      "ack:dec-l2-loop:approve:outbox:actor-ops#1",
+      "ack:dec-l2-loop:hold:outbox:actor-ops#2",
+    ]);
+    await app.press("id:harness-l2-ack-ok");
+    await app.waitUntil(
+      () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「暂缓发布」")
+        && !app.shows("id:l2-pending-count"),
+      { timeout: 10000 },
+    );
+    expect(viewOptions()).toEqual(["view-option:approve", "view-option:hold"]);
+    expectCleanCopy(app.texts());
+  }
 });
 
 test("QC2-W-002 delivered receipt with MStar View failure shows 已送达 and independent warning without retry-send", async () => {

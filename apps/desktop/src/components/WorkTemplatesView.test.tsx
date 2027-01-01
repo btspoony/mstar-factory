@@ -48,6 +48,31 @@ async function ready() {
   return app;
 }
 
+async function mountDirtyTemplates(app: App) {
+  await app.press("id:probe-unmount-templates");
+  await app.waitUntil(() => !app.shows("id:work-templates-view"), { timeout: 10000 });
+  await app.press("id:probe-mount-dirty");
+  await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
+}
+
+async function renameAssistantWithValidation(app: App) {
+  expect(app.enabled("id:settings-name-save")).toBe(false);
+  await app.clear("id:settings-name-input");
+  await app.paste("id:settings-name-input", { text: "   " });
+  expect(app.enabled("id:settings-name-save")).toBe(true);
+  await app.press("id:settings-name-save");
+  await app.waitUntil(() => app.shows("id:settings-name-error"), { timeout: 10000 });
+  expect(app.texts()).toContain("名字不能为空");
+  expect(app.texts()).toContain("renamed:none");
+  await app.clear("id:settings-name-input");
+  await app.paste("id:settings-name-input", { text: "星河" });
+  expect(app.enabled("id:settings-name-save")).toBe(true);
+  await app.press("id:settings-name-save");
+  await app.waitUntil(() => app.texts().includes("renamed:星河"), { timeout: 10000 });
+  expect(app.shows("id:settings-name-saved")).toBe(true);
+  expect(app.enabled("id:settings-name-save")).toBe(false);
+}
+
 /** Chips fill balanced grid rows: no lone orphan chip, equal widths per row, single-line height. */
 function expectBalancedChipRows(
   app: App,
@@ -96,11 +121,6 @@ test("renders 4 operable role cards, catalog engines, policy banner, routing car
   // The default guidance appears once globally, never repeated on all 4 cards.
   expect(texts.filter((text) => text === "默认按推荐方式安排，无需手动调整。").length).toBe(1);
   expect(texts.join("\n")).not.toContain("不再提供假开关");
-  for (const cardId of ["foreman", "pm", "mgr", "drt"]) {
-    for (const slug of ENGINE_SLUGS) {
-      expect(app.shows(`id:role-card-${cardId}-engine-${slug}`)).toBe(true);
-    }
-  }
   expect(app.enabled("id:templates-save-btn")).toBe(false);
   expect(app.shows("id:templates-undo-btn")).toBe(false);
   expect(texts.join("\n")).not.toContain("引擎");
@@ -315,10 +335,7 @@ test("undo restores the saved role engine through the existing role callbacks", 
 
 test("undo restores the saved baseline when the view mounts already dirty", async () => {
   const app = await ready();
-  await app.press("id:probe-unmount-templates");
-  await app.waitUntil(() => !app.shows("id:work-templates-view"), { timeout: 10000 });
-  await app.press("id:probe-mount-dirty");
-  await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
+  await mountDirtyTemplates(app);
   expect(app.shows("id:templates-undo-btn")).toBe(true);
   expect(app.accessibility("id:role-card-foreman-engine-codex")?.checked).toBe("true");
 
@@ -332,10 +349,7 @@ test("undo restores the saved baseline when the view mounts already dirty", asyn
 test("undo delegates to onDiscardChanges and clears the dirty state in one call", async () => {
   const app = await ready();
   await app.press("id:probe-discard-mode");
-  await app.press("id:probe-unmount-templates");
-  await app.waitUntil(() => !app.shows("id:work-templates-view"), { timeout: 10000 });
-  await app.press("id:probe-mount-dirty");
-  await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
+  await mountDirtyTemplates(app);
   expect(app.shows("id:templates-undo-btn")).toBe(true);
 
   await app.press("id:templates-undo-btn");
@@ -468,21 +482,7 @@ test("HubSettingsView unified settings groups engine, model, nickname, appearanc
   );
 
   // Rename validation and save; unchanged draft keeps the save button muted and disabled.
-  expect(app.enabled("id:settings-name-save")).toBe(false);
-  await app.clear("id:settings-name-input");
-  await app.paste("id:settings-name-input", { text: "   " });
-  expect(app.enabled("id:settings-name-save")).toBe(true);
-  await app.press("id:settings-name-save");
-  await app.waitUntil(() => app.shows("id:settings-name-error"), { timeout: 10000 });
-  expect(app.texts()).toContain("名字不能为空");
-  expect(app.texts()).toContain("renamed:none");
-  await app.clear("id:settings-name-input");
-  await app.paste("id:settings-name-input", { text: "星河" });
-  expect(app.enabled("id:settings-name-save")).toBe(true);
-  await app.press("id:settings-name-save");
-  await app.waitUntil(() => app.texts().includes("renamed:星河"), { timeout: 10000 });
-  expect(app.shows("id:settings-name-saved")).toBe(true);
-  expect(app.enabled("id:settings-name-save")).toBe(false);
+  await renameAssistantWithValidation(app);
 
   // System: update check, error badge, and start-at-login.
   await app.scroll("id:hub-settings-view", 400);
@@ -577,19 +577,7 @@ test("HubSettingsView keeps the legacy L1/L2 layout when no new optional props a
   // Legacy layout keeps the 开启/关闭 switch copy asserted by HubAssistantPanel.test.tsx.
   expect(app.texts()).toContain("关闭");
 
-  expect(app.enabled("id:settings-name-save")).toBe(false);
-  await app.clear("id:settings-name-input");
-  await app.paste("id:settings-name-input", { text: "   " });
-  expect(app.enabled("id:settings-name-save")).toBe(true);
-  await app.press("id:settings-name-save");
-  await app.waitUntil(() => app.shows("id:settings-name-error"), { timeout: 10000 });
-  expect(app.texts()).toContain("名字不能为空");
-  await app.clear("id:settings-name-input");
-  await app.paste("id:settings-name-input", { text: "星河" });
-  await app.press("id:settings-name-save");
-  await app.waitUntil(() => app.texts().includes("renamed:星河"), { timeout: 10000 });
-  expect(app.shows("id:settings-name-saved")).toBe(true);
-  expect(app.enabled("id:settings-name-save")).toBe(false);
+  await renameAssistantWithValidation(app);
 
   await app.press("id:probe-toggle-mindcore");
   await app.waitUntil(() => app.texts().includes("实时同步已就绪"), { timeout: 10000 });

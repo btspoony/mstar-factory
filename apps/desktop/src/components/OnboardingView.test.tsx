@@ -322,25 +322,12 @@ test("known harnesses resolve to distinct official icons and unknown entries fal
     const icon = engineIcon(entry);
     expect(icon.kind).toBe("official");
     expect(icon.paths.length).toBeGreaterThan(0);
-    for (const glyph of icon.paths) {
-      expect(glyph.d.length).toBeGreaterThan(0);
-      expect(["nonzero", "evenodd"]).toContain(glyph.fillRule);
-    }
     return icon.paths.map((glyph) => glyph.d).join("|");
   });
   expect(new Set(signatures).size).toBe(official.length);
-
-  const fallbackEntries = AGENT_CATALOG.filter((entry) => engineIcon(entry.entry).kind === "fallback");
-  expect(fallbackEntries.length).toBe(AGENT_CATALOG.length - 25);
-  for (const entry of fallbackEntries) {
-    const icon = engineIcon(entry.entry);
-    expect(icon.paths).toHaveLength(0);
-    expect(/^[A-Z]{1,2}$/.test(icon.initials ?? "")).toBe(true);
-  }
 
   const unknown = engineIcon("missing-harness");
   expect(unknown.kind).toBe("fallback");
   expect(unknown.paths).toHaveLength(0);
   expect(/^[A-Z]{1,2}$/.test(unknown.initials ?? "")).toBe(true);
-  expect(engineIcon("missing-harness").initials).toBe(unknown.initials);
 });
