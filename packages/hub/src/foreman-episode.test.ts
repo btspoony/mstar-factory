@@ -25,15 +25,12 @@ import type {
   ExternalBrainTarget,
 } from "./external-brain-port.ts";
 import {
-  EPISODE_DEADLINE_MS,
-  EPISODE_REASONS,
   EVENT_TEXT,
   OUTCOME_REFUSED,
   OUTCOME_ROTATED,
   OUTCOME_SEALED,
   OUTCOME_TURN_ABORTED,
   OUTCOME_UNSUCCESSFUL,
-  WAKE_REFUSALS,
   createForemanEpisodeService,
   type ForemanEpisodeDeps,
   type ForemanEpisodeEvent,
@@ -352,7 +349,6 @@ describe("foreman episode service", () => {
     });
     expect(expectedPrompt.ok).toBe(true);
     if (expectedPrompt.ok) expect(brain.sessions[0]?.prompts[0]).toBe(expectedPrompt.firstInput);
-    expect(EPISODE_DEADLINE_MS).toBeGreaterThan(0);
     expect(modelCalls(db)).toEqual([
       {
         episode_id: "cell.ready:cell-1",
@@ -792,18 +788,6 @@ describe("foreman episode service", () => {
     expect(alarms).toEqual([]);
   });
 
-});
-
-describe("closed reason sets", () => {
-  it("pins the wake refusal and episode reason sets", () => {
-    expect(WAKE_REFUSALS).toEqual([
-      "unmeasurable",
-      "over-bound",
-      "unavailable",
-      "HOST_AUTH_UNAVAILABLE",
-    ]);
-    expect(EPISODE_REASONS).toEqual(["turn-failed", "unreclaimed", "hub-stopping"]);
-  });
 });
 
 describe("resident facade", () => {

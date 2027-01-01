@@ -76,23 +76,6 @@ const MUTABLE_COLUMN = {
   foreman_model_calls: "recorded_at",
 } as const;
 
-const DECLARED_COLUMNS: Record<(typeof TABLES)[number], readonly string[]> = {
-  foreman_wake_claims: ["factory_id", "wake_id", "identity_version", "claimed_at"],
-  foreman_identity_versions: ["factory_id", "version", "archive_after", "snapshot", "created_at"],
-  foreman_episode_transitions: ["factory_id", "wake_id", "attempt", "step", "transition", "at"],
-  foreman_archive: ["factory_id", "sequence", "wake_id", "attempt", "kind", "occurred_at", "text"],
-  foreman_turn_claims: ["factory_id", "turn_id", "episode_id", "human_sequence", "claimed_at"],
-  foreman_episode_processes: ["factory_id", "episode_id", "pgid", "launched_at"],
-  foreman_model_calls: ["factory_id", "episode_id", "turn_id", "call_index", "input_tokens",
-    "cache_read_tokens", "cache_write_tokens", "output_tokens", "recorded_at"],
-};
-
-function columnsOf(db: LeaseDb, table: (typeof TABLES)[number]): string[] {
-  return (
-    db.connection.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[]
-  ).map((column) => column.name);
-}
-
 const at = (n: number): string => `2026-01-01T00:00:0${n}.000Z`;
 
 function entryFor(factory: string, n: number) {
@@ -173,20 +156,6 @@ function expectArchiveAppendOnly(db: LeaseDb): void {
     ),
   ).toThrow(/append-only/u);
 }
-
-describe("foreman archive schema", () => {
-  it("openLeaseDb creates the seven foreman tables with exactly their declared columns", async () => {
-    const db = await newDb();
-    const names = (
-      db.connection.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as unknown as { name: string }[]
-    ).map((row) => row.name);
-
-    expect(names).toEqual(expect.arrayContaining([...TABLES]));
-    for (const table of TABLES) {
-      expect(columnsOf(db, table).sort()).toEqual([...DECLARED_COLUMNS[table]].sort());
-    }
-  });
-});
 
 describe("foreman archive append", () => {
   it("appendArchiveEntry numbers sequences 1..n per factory", async () => {

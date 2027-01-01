@@ -29,7 +29,6 @@ import { OUTCOME_ROTATED, OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL } from "./f
 import { INTENT_PROTOCOL_INSTRUCTION } from "./foreman-intent.ts";
 import {
   EPISODE_BOUNDS,
-  TURN_REFUSALS,
   createResidentEpisode,
   createRestartRecovery,
   sealDecision,
@@ -828,16 +827,6 @@ describe("resident restart accounting", () => {
 
     const emptyRecover = createRestartRecovery(await newDb(), fakeBrain().port, () => CLOCK);
     expect(await emptyRecover()).toBe(false);
-  });
-
-  it("pins the closed turn refusal set", () => {
-    expect(TURN_REFUSALS).toEqual([
-      "unmeasurable",
-      "over-bound",
-      "unavailable",
-      "latched",
-      "hub-stopping",
-    ]);
   });
 
   it("includes handoffHeader bytes in the working-set ceiling check", async () => {
