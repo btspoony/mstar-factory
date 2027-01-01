@@ -1,6 +1,6 @@
 # ADR: `TAKING_OVER` is a factory state, not an `hc` lock
 
-Status: proposed — retained pending Track B `takingOverKeys` SQLite persistence; takeover is an explicit `herdr-app do agent.focus` action represented by `TAKING_OVER`, suppressing automatic sends and scene progression until hand-back.
+Status: implemented — `takingOverKeys` persist in the `hub_takeover_keys` table of the Hub SQLite store (`apps/desktop/src/single-process-hub.ts:1004-1036`), reload on Hub open (`:3981-3984`) and are written by `setTakingOver` (`:7033-7064`) and `herdrFocus` (`:7085-7118`); verified by `apps/desktop/src/single-process-hub.test.ts:10853` (`takingOverKeys persist across hub restart and suppress auto-send and label sync until cleared`). Takeover is an explicit `herdr-app do agent.focus` action represented by `TAKING_OVER`, suppressing automatic sends and scene progression until hand-back.
 Date: 2026-12-01
 Depends on: [HC session isolation](../../implemented/architecture/2026-12-01-hc-session-isolation-model.md), [Factory sleep semantics](../../rejected/architecture/2026-12-01-factory-sleep-semantics.md), [Factory exec native boundary](../../implemented/architecture/2026-12-25-factory-exec-opaque-native-boundary.md)
 
@@ -22,7 +22,7 @@ The PRD names `TAKING_OVER` a "write lock" held on the terminal. The `hc` termin
 
 Without a decision, takeover can be "detected" by reading pane text or by trusting an agent's account. Both violate deterministic state. A hand-back that assumes the old terminal picture is still current can send the first post-takeover action against stale state.
 
-## Proposal
+## Decision
 
 `TAKING_OVER` is a Factory-owned per-cell state. Entering it means automatic sends and automatic scene progression stop; leaving it means Factory re-observes the terminal before resuming.
 
@@ -40,7 +40,7 @@ The generic intent log remains the durable record for Factory-side transitions w
 - **Infer takeover from terminal output or an agent message.** No explicit UI action. Rejected because screen text and narration are not deterministic state.
 - **Resume automatically after a fixed timeout.** Simple hand-back. Rejected because a long human action would be interrupted and the terminal's current state would not be re-observed.
 
-## Acceptance criteria
+## Consequences
 
 - The owner enters takeover through the explicit Herdr focus action, and `TAKING_OVER` appears in both node detail and scene only after the focus result succeeds.
 - While `TAKING_OVER` is active, zero automatic `terminal.send` calls and zero automatic scene-progression actions occur for that actor.

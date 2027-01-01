@@ -176,7 +176,6 @@ primitiveGlobs:
   - "apps/desktop/src/components/OnboardingView.tsx"
   - "apps/desktop/src/components/EngineSwitcher.tsx"
 
-# LEVEL2_PLACEHOLDER: mirror the component scales when DESIGN.md reaches Level 2. See references/completeness-checklist.md § Level 2.
 ---
 
 <!-- COMPLETENESS_LEVEL: BELOW_MVP — last audited 2027-01-01 -->
@@ -269,7 +268,7 @@ The breakpoints are identical to `DESIGN.md`; do not duplicate them here. In sho
 the one width breakpoint, and `prefers-reduced-motion: no-preference` gates the thinking-dot loop.
 The PM-approved scoped Level 1 exception for the single width breakpoint (2026-12-06) applies to
 both themes; `DESIGN.md` records it, together with the 2027-01-01 completeness audit
-(`BELOW_MVP`, 13 of 35 items, 16 of 16 AA text pairs) and the reason each remaining item is open.
+(`BELOW_MVP`, 12 of 35 items, 16 of 16 AA text pairs) and the reason each remaining item is open.
 
 ## Elevation & Depth
 

@@ -176,7 +176,6 @@ primitiveGlobs:
   - "apps/desktop/src/components/OnboardingView.tsx"
   - "apps/desktop/src/components/EngineSwitcher.tsx"
 
-# LEVEL2_PLACEHOLDER: complete the component scales — Button, Input and size variants — and the full color/typography scales. See references/completeness-checklist.md § Level 2.
 ---
 
 <!-- COMPLETENESS_LEVEL: BELOW_MVP — last audited 2027-01-01 -->
@@ -365,7 +364,7 @@ a second breakpoint returns to prototype review.
 
 ### Completeness audit
 
-Audited 2027-01-01 with `mstar-harness lint --type design-md .`: `BELOW_MVP`, 13 of 35 checklist
+Audited 2027-01-01 with `mstar-harness lint --type design-md .`: `BELOW_MVP`, 12 of 35 checklist
 items passing, 16 of 16 component text pairs at or above WCAG AA across both themes. The verdict is
 recorded as-is; no token is added only to raise the level.
 

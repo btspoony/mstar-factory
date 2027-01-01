@@ -37,3 +37,9 @@ Owner decisions `OD-001`..`OD-006` settled the desktop UI craft direction on 202
 
 - Owner decisions `OD-001`..`OD-006`: receipts `dec-5a019d43-4439-4930-a58c-23eefe8fc296`, `dec-4458edf9-7910-464b-bb13-85487ac962de`, `dec-8ec5c35d-e469-4740-ada9-ae18b296f92a`, `dec-b5f0af6b-902e-4593-8606-fe2325519114`, `dec-bc9ebc3b-48f5-42dc-aae9-211e70092724`, `dec-eab76b33-fd61-444e-9570-826eab43ba27` (2027-01-01), bundle `notes:2027-01-01/desktop-ui-ux-craft`.
 - `DESIGN.md`, `DESIGN.dark.md`, `apps/desktop/theme.json`, `design-system/tokens.fixture.json`, `design-system/sync-tokens-fixture.mjs`, `.github/workflows/ci.yml`, `.agents/skills/design-system/SKILL.md`.
+
+## Completion Record
+
+- On 2027-01-02 at HEAD `99dcaf87`, the three implementation tracks completed and merged: PR #155 (`feat/ui-t1-deps-design-os-onboarding`), PR #156 (`feat/ui-t3-secondary-unified-settings`), and PR #157 (`feat/ui-t2-workbench-shell-canvas`).
+- `apps/desktop/src/components/ui-primitives.tsx` is the shared UI primitive boundary: it imports only `nsh` and `nsh/base` plus pure TypeScript, with zero backend, IPC, store or hub imports.
+- Ruling 5 (`pr_merge_signoff_delegated: denied`) remains explicitly intact: this wave granted no self-merge delegation.
