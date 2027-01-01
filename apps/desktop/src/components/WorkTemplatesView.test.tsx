@@ -45,7 +45,7 @@ async function ready() {
   return app;
 }
 
-test("renders exactly 4 top-level role cards, policy banner, routing card, and clean copy", async () => {
+test("renders 4 operable role cards, catalog engines, policy banner, routing card, and clean copy", async () => {
   const app = await ready();
   expect(app.shows("id:role-card-foreman")).toBe(true);
   expect(app.shows("id:role-card-pm")).toBe(true);
@@ -59,10 +59,22 @@ test("renders exactly 4 top-level role cards, policy banner, routing card, and c
   expect(texts).not.toContain("工作安排模板");
   expect(texts).not.toContain("Foreman (orche)");
   for (const text of [
+    "工头", "项目经理", "验证管家", "执行席位",
     "总管", "开发", "核验", "专项", "与默认推荐一致",
     "会话保持、中断恢复等底层安排由团队自动处理，无需你手动操心。",
-    "小修", "→ 专家", "标准功能", "调研与审计", "默认按推荐方式安排，无需手动调整。",
+    "小修", "→ 专家", "标准功能", "调研与审计",
+    "OMP (oh-my-pi)", "Codex", "Claude Code", "DSH", "OpenCode", "Pi",
   ]) expect(texts).toContain(text);
+  // The default guidance appears once globally, never repeated on all 4 cards.
+  expect(texts.filter((text) => text === "默认按推荐方式安排，无需手动调整。").length).toBe(1);
+  expect(texts.join("\n")).not.toContain("不再提供假开关");
+  for (const cardId of ["foreman", "pm", "mgr", "drt"]) {
+    expect(app.shows(`id:role-card-${cardId}-engine-codex`)).toBe(true);
+    expect(app.shows(`id:role-card-${cardId}-engine-opencode`)).toBe(true);
+    expect(app.shows(`id:role-card-${cardId}-engine-pi`)).toBe(true);
+  }
+  expect(app.enabled("id:templates-save-btn")).toBe(false);
+  expect(app.shows("id:templates-undo-btn")).toBe(false);
   expect(texts.join("\n")).not.toContain("引擎");
   expect(texts.join("\n")).not.toContain("模型");
   expectCleanCopy(texts);
@@ -75,7 +87,7 @@ test("renders exactly 4 top-level role cards, policy banner, routing card, and c
   expect(app.texts().join("\n")).toContain("模型");
 });
 
-test("12 canonical leaf roles accordion starts collapsed in Layer 1 and expands with override controls in detailMode", async () => {
+test("12 canonical leaf roles use a compact 3-column grid with Chinese names, L2-only slugs, and operable controls", async () => {
   const app = await ready();
 
   expect(app.shows("id:advanced-roles-list")).toBe(false);
@@ -88,27 +100,47 @@ test("12 canonical leaf roles accordion starts collapsed in Layer 1 and expands 
   expect(app.texts().join("\n")).not.toContain("引擎");
   expect(app.texts().join("\n")).not.toContain("模型");
 
-  await app.press("id:toggle-detail-mode");
-  await app.waitUntil(() => app.shows("id:advanced-roles-list"), {
-    timeout: 10000,
-  });
-  expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({
-    expanded: true,
-  });
-  expect(app.texts().join("\n")).toContain(
-    "高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 0 项）",
-  );
-
+  await app.press("id:toggle-advanced-roles");
+  await app.waitUntil(() => app.shows("id:advanced-roles-list"), { timeout: 10000 });
   for (const role of CANONICAL_LEAF_ROLES) {
     expect(app.shows(`id:leaf-role-${role}`)).toBe(true);
   }
+  const l1Seats = app.texts("id:advanced-roles-list").join("\n");
+  expect(l1Seats).toContain("架构");
+  expect(l1Seats).toContain("跟随席位");
+  expect(l1Seats).not.toContain("不再提供假开关");
+  expect(l1Seats).not.toContain("只读");
+  for (const role of CANONICAL_LEAF_ROLES) expect(l1Seats).not.toContain(role);
 
-  // Non-launch leaf overrides and model options are read-only, never interactive fake switches.
-  expect(app.shows("id:leaf-role-architect-engine-codex")).toBe(false);
-  expect(app.shows("id:leaf-mode-architect-override")).toBe(false);
-  expect(app.shows("id:leaf-role-architect-model-codex-mini")).toBe(false);
-  expect(app.texts("id:advanced-roles-list").join("\n")).toContain("只读");
-  expect(app.texts()).toContain("leaf:none");
+  await app.scroll("id:work-templates-view", 520);
+  const firstRow = ["architect", "prototyper", "verifier"].map((role) =>
+    app.layout(`id:leaf-role-${role}`),
+  );
+  const nextRow = app.layout("id:leaf-role-code-reviewer");
+  expect(firstRow.every((box) => box !== null)).toBe(true);
+  expect(nextRow).not.toBeNull();
+  expect(Math.abs(firstRow[0]!.y - firstRow[1]!.y)).toBeLessThan(2);
+  expect(Math.abs(firstRow[1]!.y - firstRow[2]!.y)).toBeLessThan(2);
+  expect(firstRow[0]!.x).toBeLessThan(firstRow[1]!.x);
+  expect(firstRow[1]!.x).toBeLessThan(firstRow[2]!.x);
+  expect(nextRow!.y).toBeGreaterThan(firstRow[0]!.y);
+
+  await app.press("id:toggle-detail-mode");
+  await app.waitUntil(() => app.texts().includes("Foreman (orche)"), { timeout: 10000 });
+  expect(app.texts().join("\n")).toContain(
+    "高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 0 项）",
+  );
+  const l2Seats = app.texts("id:advanced-roles-list").join("\n");
+  for (const role of CANONICAL_LEAF_ROLES) expect(l2Seats).toContain(role);
+
+  await app.press("id:leaf-role-architect-engine-codex");
+  await app.waitUntil(() => app.texts().includes("leaf:architect:override:Codex:"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().join("\n").includes("当前已覆写 1 项"), { timeout: 10000 });
+  expect(app.texts("id:advanced-roles-list").join("\n")).toContain("单独指定 Codex");
+
+  await app.press("id:leaf-role-architect-follow");
+  await app.waitUntil(() => app.texts().includes("leaf:architect:plugin::"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().join("\n").includes("当前已覆写 0 项"), { timeout: 10000 });
 });
 
 test("detailMode auto-expands advanced roles and toggle collapses and re-expands them", async () => {
@@ -146,33 +178,55 @@ test("detailMode auto-expands advanced roles and toggle collapses and re-expands
   expect(app.shows("id:advanced-roles-list")).toBe(false);
 });
 
-test("only launch-effective role engine switch is interactive in detailMode and save invokes callbacks", async () => {
+test("all four role cards expose catalog engine pickers in Layer 1 and save follows dirty state", async () => {
   const app = await ready();
-  expect(app.shows("id:role-card-foreman-engine-codex")).toBe(false);
-  await app.press("id:toggle-detail-mode");
-  await app.waitUntil(() => app.shows("id:role-card-foreman-engine-codex"), { timeout: 10000 });
-
-  expect(app.shows("id:role-card-pm-engine-codex")).toBe(false);
-  expect(app.shows("id:role-card-mgr-engine-codex")).toBe(false);
-  expect(app.shows("id:role-card-drt-engine-codex")).toBe(false);
-  expect(app.shows("id:role-card-pm-engine-readonly")).toBe(true);
+  expect(app.enabled("id:templates-save-btn")).toBe(false);
+  expect(app.shows("id:templates-undo-btn")).toBe(false);
+  expect(app.shows("id:role-card-pm-engine-readonly")).toBe(false);
+  expect(app.shows("id:role-card-foreman-launch-note")).toBe(true);
+  for (const cardId of ["foreman", "pm", "mgr", "drt"]) {
+    for (const slug of ["omp-oh-my-pi", "codex", "claude-code", "dsh", "opencode", "pi"]) {
+      expect(app.shows(`id:role-card-${cardId}-engine-${slug}`)).toBe(true);
+    }
+  }
 
   await app.press("id:role-card-foreman-engine-codex");
   await app.waitUntil(() => app.texts().includes("role:foreman:Codex:"), { timeout: 10000 });
   expect(app.texts()).toContain("已调整 1 项");
+  expect(app.enabled("id:templates-save-btn")).toBe(true);
+  expect(app.shows("id:templates-undo-btn")).toBe(true);
+
+  await app.press("id:role-card-pm-engine-opencode");
+  await app.waitUntil(() => app.texts().includes("role:pm:OpenCode:"), { timeout: 10000 });
+  await app.press("id:role-card-mgr-engine-pi");
+  await app.waitUntil(() => app.texts().includes("role:mgr:Pi:"), { timeout: 10000 });
+  await app.press("id:role-card-drt-engine-dsh");
+  await app.waitUntil(() => app.texts().includes("role:drt:DSH:"), { timeout: 10000 });
+  await app.press("id:role-card-foreman-engine-opencode");
+  await app.waitUntil(() => app.texts().includes("role:foreman:OpenCode:"), { timeout: 10000 });
 
   await app.press("id:templates-save-btn");
-  await app.waitUntil(() => app.texts().includes("saved:1"), {
-    timeout: 10000,
-  });
+  await app.waitUntil(
+    () => app.texts().includes("saved:1") && app.texts().includes("与默认推荐一致"),
+    { timeout: 10000 },
+  );
   expect(app.shows("id:templates-save-notice")).toBe(true);
-  expect(app.texts()).toContain("与默认推荐一致");
+  expect(app.enabled("id:templates-save-btn")).toBe(false);
+  expect(app.shows("id:templates-undo-btn")).toBe(false);
 });
 
-test("de-faked team view never renders non-effective model options or model chips", async () => {
+test("undo restores the saved role engine through the existing role callbacks", async () => {
+  const app = await ready();
+  await app.press("id:role-card-foreman-engine-codex");
+  await app.waitUntil(() => app.texts().includes("role:foreman:Codex:"), { timeout: 10000 });
+  await app.press("id:templates-undo-btn");
+  await app.waitUntil(() => app.texts().includes("role:foreman:OMP (oh-my-pi):"), { timeout: 10000 });
+});
+
+test("team view never renders non-effective model options or model chips", async () => {
   const app = await ready();
   await app.press("id:toggle-detail-mode");
-  await app.waitUntil(() => app.shows("id:role-card-foreman-engine-codex"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("Foreman (orche)"), { timeout: 10000 });
 
   for (const model of ["default-high", "reasoning-pro", "fast-draft", "gpt-5-codex", "codex-mini", "claude-sonnet-4", "claude-opus-4", "dsh-default", "dsh-fast"]) {
     expect(app.texts("id:work-templates-view").join("\n")).not.toContain(model);
