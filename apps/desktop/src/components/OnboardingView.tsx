@@ -16,8 +16,9 @@ import type { HarnessIconView } from "agents-hub";
 import { BrandMark } from "./BrandMark";
 import { FactoryScene } from "./FactoryScene";
 import { cachedPath, DecorativeGlyph, MiniIcon } from "./ui-primitives";
+// EngineSwitcher.tsx still imports these from here; drop the compat re-export once it
+// points at ./ui-primitives directly.
 export { DecorativeGlyph, MiniIcon };
-export type { MiniIconName } from "./ui-primitives";
 import { agentByEntry, agentName } from "../agents-hub-catalog";
 import { PERSISTENCE_ERROR, PERSISTENCE_GUIDE_TITLE } from "../agents-hub-engine";
 import type {

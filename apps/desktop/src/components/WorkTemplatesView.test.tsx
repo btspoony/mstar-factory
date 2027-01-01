@@ -97,9 +97,9 @@ test("renders 4 operable role cards, catalog engines, policy banner, routing car
   expect(texts.filter((text) => text === "默认按推荐方式安排，无需手动调整。").length).toBe(1);
   expect(texts.join("\n")).not.toContain("不再提供假开关");
   for (const cardId of ["foreman", "pm", "mgr", "drt"]) {
-    expect(app.shows(`id:role-card-${cardId}-engine-codex`)).toBe(true);
-    expect(app.shows(`id:role-card-${cardId}-engine-opencode`)).toBe(true);
-    expect(app.shows(`id:role-card-${cardId}-engine-pi`)).toBe(true);
+    for (const slug of ENGINE_SLUGS) {
+      expect(app.shows(`id:role-card-${cardId}-engine-${slug}`)).toBe(true);
+    }
   }
   expect(app.enabled("id:templates-save-btn")).toBe(false);
   expect(app.shows("id:templates-undo-btn")).toBe(false);
@@ -283,6 +283,8 @@ test("all four role cards expose catalog engine pickers in Layer 1 and save foll
 
 test("team view engine picker follows the live agents-hub catalog", async () => {
   const app = await ready();
+  await app.press("id:probe-toggle-engine-catalog");
+  await app.waitUntil(() => app.shows("id:role-card-foreman-engine-omp-oh-my-pi"), { timeout: 10000 });
   const texts = app.texts();
   for (const entry of ["omp", "codex", "claude", "dsh", "opencode", "pi"] as const) {
     const meta = AGENT_CATALOG.find((item) => item.entry === entry);
@@ -296,6 +298,9 @@ test("team view engine picker follows the live agents-hub catalog", async () => 
             .replace(/[^a-z0-9]+/g, "-")
             .replace(/^-+|-+$/g, "");
     expect(texts).toContain(expected);
+    expect(app.shows(`id:role-card-foreman-engine-${slug}`)).toBe(true);
+  }
+  for (const slug of ENGINE_SLUGS) {
     expect(app.shows(`id:role-card-foreman-engine-${slug}`)).toBe(true);
   }
 });

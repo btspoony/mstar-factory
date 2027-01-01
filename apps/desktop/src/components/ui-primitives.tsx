@@ -73,6 +73,115 @@ export function DecorativeGlyph(props: {
   );
 }
 
+export interface SectionLabelProps {
+  readonly label: string;
+  readonly count?: number | string;
+  readonly testID?: string;
+}
+
+/** Small group label shared by secondary modules. */
+export function SectionLabel(props: SectionLabelProps): JSX.Element {
+  return (
+    <View testID={props.testID} class="flex-row items-center gap-2 px-1">
+      <Text class="text-(length:--text-label) font-semibold text-ink-dim">{props.label}</Text>
+      {props.count !== undefined ? (
+        <Text class="text-(length:--text-label) text-ink-faint">{String(props.count)}</Text>
+      ) : null}
+    </View>
+  );
+}
+
+export interface SettingsSectionProps {
+  readonly title?: string;
+  readonly subtitle?: string;
+  readonly testID?: string;
+  readonly actions?: ViewProps["children"];
+  readonly children?: ViewProps["children"];
+}
+
+/** Card boundary on canvas-bg; nested rows use tone only (no cards-in-cards). */
+export function SettingsSection(props: SettingsSectionProps): JSX.Element {
+  return (
+    <View testID={props.testID} class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
+      {props.title !== undefined || props.actions !== undefined ? (
+        <View class="flex-row items-start gap-2 px-1">
+          <View class="min-w-0 flex-1 gap-0.5">
+            {props.title !== undefined ? (
+              <Text class="text-(length:--text-heading) font-semibold text-ink">{props.title}</Text>
+            ) : null}
+            {props.subtitle !== undefined ? (
+              <Text class="text-(length:--text-label) text-ink-dim">{props.subtitle}</Text>
+            ) : null}
+          </View>
+          {props.actions}
+        </View>
+      ) : null}
+      {props.children}
+    </View>
+  );
+}
+
+export interface SettingsRowProps {
+  readonly testID?: string;
+  readonly class?: string;
+  readonly children?: ViewProps["children"];
+}
+
+/** Nested row separated from its section card by surface-raised tone alone. */
+export function SettingsRow(props: SettingsRowProps): JSX.Element {
+  return (
+    <View
+      testID={props.testID}
+      class={`min-h-11 flex-row items-center gap-3 rounded-(--radius-sm) bg-surface-raised px-3 py-2 ${props.class ?? ""}`}
+    >
+      {props.children}
+    </View>
+  );
+}
+
+export interface SegmentedTabsOption<T extends string> {
+  readonly value: T;
+  readonly label: string;
+  readonly testID?: string;
+}
+
+export interface SegmentedTabsProps<T extends string> {
+  readonly options: readonly SegmentedTabsOption<T>[];
+  readonly value: T;
+  readonly onChange: (value: T) => void;
+  readonly accessibilityLabel?: string;
+  readonly testID?: string;
+}
+
+/** Native tab strip used by unified in-page settings and secondary modules. */
+export function SegmentedTabs<T extends string>(props: SegmentedTabsProps<T>): JSX.Element {
+  return (
+    <View
+      testID={props.testID}
+      accessibilityLabel={props.accessibilityLabel}
+      class="flex-row items-center gap-0.5 self-start rounded-(--radius-sm) bg-canvas-bg p-0.5"
+    >
+      {props.options.map((option) => {
+        const selected = option.value === props.value;
+        return (
+          <Button
+            testID={option.testID}
+            accessibilityState={{ selected }}
+            onPress={() => props.onChange(option.value)}
+            class={`min-h-6 items-center justify-center rounded-(--radius-xs) px-2.5 py-0.5 ${FOCUS_RING} ${
+              selected ? "bg-surface-hover" : ""
+            }`}
+          >
+            <Text class={`text-(length:--text-label) ${selected ? "font-semibold text-ink" : "text-ink-dim"}`}>
+              {option.label}
+            </Text>
+          </Button>
+        );
+      })}
+    </View>
+  );
+}
+
 export interface ToggleRowProps {
   readonly testID: string;
   readonly label: string;
@@ -93,10 +202,7 @@ export interface ToggleRowProps {
 /** Boolean setting row: current state reads on the left, the action verb on the right. */
 export function ToggleRow(props: ToggleRowProps): JSX.Element {
   return (
-    <View
-      testID={props.testID}
-      class="min-h-11 flex-row items-center gap-3 rounded-(--radius-sm) bg-surface-raised px-3 py-2 flex-wrap"
-    >
+    <SettingsRow testID={props.testID} class="flex-wrap">
       <View class="min-w-0 flex-1 gap-1">
         <View class="flex-row flex-wrap items-center gap-2">
           <Text
@@ -133,7 +239,7 @@ export function ToggleRow(props: ToggleRowProps): JSX.Element {
           {props.actionLabel}
         </Text>
       </Button>
-    </View>
+    </SettingsRow>
   );
 }
 

@@ -32,6 +32,7 @@ const openModelCount = signal(0);
 const openFullCount = signal(0);
 const renamedLog = signal("none");
 const detailMode = signal(false);
+const engineCatalogEnabled = signal(false);
 const unifiedSettings = signal(true);
 const petVisible = signal(true);
 const petToggleCount = signal(0);
@@ -142,6 +143,11 @@ const PROBE_BUTTONS: readonly {
     label: "弃改回调",
     onPress: () => discardMode.set(!discardMode()),
   },
+  {
+    testID: "probe-toggle-engine-catalog",
+    label: "实时目录",
+    onPress: () => engineCatalogEnabled.set(!engineCatalogEnabled()),
+  },
 ];
 
 mount(() => (
@@ -179,7 +185,7 @@ mount(() => (
       {activeTab() === "templates" && templatesVisible() ? (
         <WorkTemplatesView
           snapshot={snapshot()}
-          engineCatalog={AGENT_CATALOG}
+          {...(engineCatalogEnabled() ? { engineCatalog: AGENT_CATALOG } : {})}
           savedSnapshot={savedSnapshot()}
           saveNotice={saveNotice()}
           detailMode={detailMode()}

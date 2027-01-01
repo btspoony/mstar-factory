@@ -9,8 +9,13 @@ import type {
 } from "../console-state-ports";
 import { TASK_ROUTING_ROWS, countLeafRoleOverrides } from "../console-state-v3";
 import { bossRoleLabel } from "../console-state-copy";
-import { DecorativeGlyph, DisclosureButton, MiniIcon } from "./ui-primitives";
-import { SectionLabel, SettingsSection } from "./RepoMountPanel";
+import {
+  DecorativeGlyph,
+  DisclosureButton,
+  MiniIcon,
+  SectionLabel,
+  SettingsSection,
+} from "./ui-primitives";
 
 interface WorkTemplatesViewProps {
   readonly snapshot: WorkTemplateSnapshot;
@@ -81,23 +86,16 @@ function deriveEngineOptions(
   return options;
 }
 
-// zero-backend probe fallback: probes/v03-attention-hub cannot resolve agents-hub, so
-// derive the picker from the snapshot's existing harnesses instead of mirroring the full catalog.
-function snapshotEngineOptions(snapshot: WorkTemplateSnapshot): readonly RoleEngineOption[] {
-  const harnesses: string[] = [];
-  const add = (harness: string | undefined) => {
-    if (harness === undefined || harness.length === 0 || harnesses.includes(harness)) return;
-    harnesses.push(harness);
-  };
-  for (const card of snapshot.roleCards) add(card.harness);
-  for (const row of snapshot.leafRoles) {
-    if (row.mode === "override") add(row.harness);
-  }
-  return harnesses.map((harness) => {
-    const slug = engineSlug(harness);
-    return { entry: slug, harness, slug };
-  });
-}
+// zero-backend probe fallback: used only when callers omit `engineCatalog`; mirrors the
+// six engine entries without importing agents-hub so probes still resolve.
+const PROBE_ENGINE_FALLBACK: readonly RoleEngineOption[] = [
+  { entry: "omp", harness: "OMP (oh-my-pi)", slug: "omp-oh-my-pi" },
+  { entry: "codex", harness: "Codex", slug: "codex" },
+  { entry: "claude", harness: "Claude Code", slug: "claude-code" },
+  { entry: "dsh", harness: "DSH", slug: "dsh" },
+  { entry: "opencode", harness: "OpenCode", slug: "opencode" },
+  { entry: "pi", harness: "Pi", slug: "pi" },
+];
 
 // Explicit basis-0 keeps every chip in a row strictly equal regardless of content.
 const CHIP_GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
@@ -150,7 +148,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
   const engineOptions = (): readonly RoleEngineOption[] =>
     props.engineCatalog !== undefined
       ? deriveEngineOptions(props.engineCatalog)
-      : snapshotEngineOptions(props.snapshot);
+      : PROBE_ENGINE_FALLBACK;
   const advancedShown = () => advancedOverride() ?? detailMode();
   const bossTitle = (id: RoleCardId) => bossRoleLabel(id, false);
   const roleTitle = (id: RoleCardId) => (detailMode() ? expertTitle(id) : BOSS_ROLE_TITLES[id]);
