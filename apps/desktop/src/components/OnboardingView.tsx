@@ -12,9 +12,11 @@ import {
   untracked,
 } from "nsh";
 import { Button } from "nsh/base";
+import { AgentsHub } from "agents-hub";
+import type { HarnessIconView } from "agents-hub";
 import { BrandMark } from "./BrandMark";
 import { FactoryScene } from "./FactoryScene";
-import { agentByEntry } from "../agents-hub-catalog";
+import { agentByEntry, agentName } from "../agents-hub-catalog";
 import { PERSISTENCE_ERROR, PERSISTENCE_GUIDE_TITLE } from "../agents-hub-engine";
 import type {
   EngineChoiceState,
@@ -83,81 +85,6 @@ function transportLabelOf(entry: string): string {
   return agentByEntry(entry)?.transportLabel ?? "";
 }
 
-interface EngineIconShape {
-  readonly d: string;
-  readonly fill?: boolean;
-  readonly stroke?: number;
-  readonly rule?: "evenodd";
-  readonly opacity?: number;
-  readonly rotate?: number;
-}
-
-// Monochrome engine marks ported from onboarding-p1.html `marks` on a 32x32 grid.
-const ENGINE_ICON_MARKS: Readonly<Record<string, { readonly viewBox: number; readonly shapes: readonly EngineIconShape[] }>> = {
-  claude: {
-    viewBox: 32,
-    shapes: Array.from({ length: 12 }, (_, n) => ({
-      d: "M14.4 16 13 2.2 16.4 1l.8 15Z",
-      rotate: n * 30,
-    })),
-  },
-  codex: {
-    viewBox: 32,
-    shapes: [{
-      d: "M9 26a7.1 7.1 0 0 1-4-13 10.5 10.5 0 0 1 20.1-1 7.3 7.3 0 0 1-2.4 14H9Zm1-14 4.5 4.5L10 21m7-1h5",
-      stroke: 2.5,
-    }],
-  },
-  dsh: {
-    viewBox: 32,
-    shapes: [{
-      d: "M2 11C7 7 12 8 17 13l5 4c2-2 1-6-2.5-9 4-1 5 1 6 2 1.5-3 4-3 6-2-1 3-2.3 5-4.6 5.5.2 7.3-5.3 13-13.6 12C7 25 3.6 19 2 15.6 6 17 8.5 18 11 17 8 13 6 11.7 2 11Zm9 1a1.4 1.4 0 1 0 .01 0M10 19q6 6 11 1c-6 1-7-2-11-1Z",
-      rule: "evenodd",
-    }],
-  },
-  opencode: {
-    viewBox: 32,
-    shapes: [
-      { d: "M4 2h24v28H4zm6 6v16h12V8z", rule: "evenodd" },
-      { d: "M10 18h12v6H10z", opacity: 0.45 },
-    ],
-  },
-  kimi: {
-    viewBox: 32,
-    shapes: [
-      { d: "M4 3h5v13L21 4h6L15 16l13 13h-7L9 17v12H4z" },
-      { d: "M30 5.5a3.5 3.5 0 1 1-7 0a3.5 3.5 0 1 1 7 0Z" },
-    ],
-  },
-  pi: {
-    viewBox: 32,
-    shapes: [{ d: "M3 5h26v5h-3v17h-5V10H11v14H6V10H3zM3 24h5v4H3z" }],
-  },
-  "cursor-agent": {
-    viewBox: 32,
-    shapes: [
-      { d: "m16 1 13 7.5v15L16 31 3 23.5v-15z", stroke: 1.6 },
-      { d: "M3 8.5 16 1l13 7.5L16 31V16zM16 16 3 23.5v-15z" },
-    ],
-  },
-  qwen: {
-    viewBox: 32,
-    shapes: [
-      { d: "m16 2 5 8h8l-5 8 4 7h-8l-4 6-5-7H3l4-7-4-7h8z", stroke: 2.4 },
-      { d: "m11 10 10 1-5 9z", stroke: 2.4 },
-    ],
-  },
-  gemini: {
-    viewBox: 32,
-    shapes: [{ d: "M16 0Q17 15 32 16 17 17 16 32 15 17 0 16 15 15 16 0" }],
-  },
-};
-
-const ENGINE_ICON_FALLBACK = {
-  viewBox: 24,
-  shapes: [{ d: "m4 6 6 6-6 6M12 18h8", stroke: 1.6 }],
-} as const;
-
 const PATH_CACHE = new Map<string, Path2D>();
 
 function cachedPath(d: string): Path2D {
@@ -169,14 +96,44 @@ function cachedPath(d: string): Path2D {
   return path;
 }
 
-/** Monochrome token-only engine icon ported from onboarding-p1.html `marks`. */
+function monogram(name: string): string {
+  const words = name.match(/[A-Za-z0-9]+/g) ?? [];
+  const first = words[0] ?? "?";
+  return (words.length >= 2 ? first[0] + words[1][0] : first.slice(0, 2)).toUpperCase();
+}
+
+/** Official agents-hub icon, or a deterministic monogram when the harness ships none. */
+export function engineIcon(entry: string): HarnessIconView {
+  const name = agentName(entry);
+  const icon = AgentsHub.harnessIconOrFallback(entry, name);
+  if (icon.kind === "official" && icon.paths.length > 0) return icon;
+  return { ...icon, initials: icon.initials?.trim() || monogram(name) };
+}
+
+interface IconViewBox {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+function parseIconViewBox(viewBox: string): IconViewBox {
+  const parts = viewBox.trim().split(/[\s,]+/).map(Number);
+  if (parts.length === 4 && parts.every(Number.isFinite) && parts[2] > 0 && parts[3] > 0) {
+    return { x: parts[0], y: parts[1], width: parts[2], height: parts[3] };
+  }
+  return { x: 0, y: 0, width: 24, height: 24 };
+}
+
+/** Monochrome token-only engine icon from official agents-hub 0.7.0 assets. */
 export function EngineBadgeMark(props: {
   readonly entry: string;
   readonly size?: number;
   readonly tone?: "accent" | "ink-dim";
 }) {
   const size = props.size ?? 20;
-  const mark = ENGINE_ICON_MARKS[props.entry] ?? ENGINE_ICON_FALLBACK;
+  const icon = engineIcon(props.entry);
+  const viewBox = parseIconViewBox(icon.viewBox);
   return (
     <Canvas
       testID={`engine-mark-${props.entry}`}
@@ -185,28 +142,27 @@ export function EngineBadgeMark(props: {
       draw={(cx, box) => {
         const color = token(props.tone ?? "ink-dim");
         cx.save();
-        cx.scale(box.width / mark.viewBox, box.height / mark.viewBox);
         cx.fillStyle = color;
         cx.strokeStyle = color;
         cx.lineCap = "round";
         cx.lineJoin = "round";
-        for (const shape of mark.shapes) {
-          const rotated = shape.rotate !== undefined;
-          if (rotated) {
-            cx.save();
-            cx.translate(16, 16);
-            cx.rotate((shape.rotate! * Math.PI) / 180);
-            cx.translate(-16, -16);
+        if (icon.paths.length === 0) {
+          cx.font = `600 ${Math.round(size * 0.42)}px sans-serif`;
+          cx.textAlign = "center";
+          cx.textBaseline = "middle";
+          cx.fillText(icon.initials ?? "?", box.width / 2, box.height / 2);
+        } else {
+          cx.scale(box.width / viewBox.width, box.height / viewBox.height);
+          cx.translate(-viewBox.x, -viewBox.y);
+          for (const glyph of icon.paths) {
+            const p = cachedPath(glyph.d);
+            if (glyph.stroke) {
+              cx.lineWidth = glyph.strokeWidth ?? 1.5;
+              cx.stroke(p);
+            } else {
+              cx.fill(p, glyph.fillRule);
+            }
           }
-          if (shape.opacity !== undefined) cx.globalAlpha = shape.opacity;
-          const path = cachedPath(shape.d);
-          if (shape.stroke !== undefined) {
-            cx.lineWidth = shape.stroke;
-            cx.stroke(path);
-          }
-          if (shape.fill === true || shape.stroke === undefined) cx.fill(path, shape.rule ?? "nonzero");
-          if (shape.opacity !== undefined) cx.globalAlpha = 1;
-          if (rotated) cx.restore();
         }
         cx.restore();
       }}

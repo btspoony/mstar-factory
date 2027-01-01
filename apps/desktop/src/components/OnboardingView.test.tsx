@@ -1,7 +1,23 @@
 import { expect, open, test } from "nsh/test";
+import { AGENT_CATALOG } from "../agents-hub-catalog";
+import { engineIcon } from "./OnboardingView";
 
 const PROBE = "../../probes/onboarding/App.tsx";
 const DESKTOP = { platform: "macos", width: 800, height: 700 } as const;
+
+interface LayoutNode {
+  readonly type: string;
+  readonly testID?: string | null;
+  readonly children: readonly LayoutNode[];
+}
+
+function layoutHasCanvas(nodes: readonly LayoutNode[], testID: string): boolean {
+  for (const node of nodes) {
+    if (node.testID === testID && node.type === "canvas") return true;
+    if (layoutHasCanvas(node.children, testID)) return true;
+  }
+  return false;
+}
 
 test("split-grid renders the left detail column and grouped two-column engine cards", async () => {
   const app = await open(PROBE, DESKTOP);
@@ -103,11 +119,19 @@ test("empty discovery shows the curated six and keeps the 26-item catalog collap
   expect(app.texts()).toContain("查看全部 26 个支持列表");
   expect(app.shows("id:curated-claude")).toBe(true);
   expect(app.shows("id:curated-cursor-agent")).toBe(true);
+  const curatedTree = app.layoutTree();
+  for (const entry of ["claude", "codex", "dsh", "opencode", "kimi", "cursor-agent"]) {
+    expect(layoutHasCanvas(curatedTree, `engine-mark-${entry}`)).toBe(true);
+  }
   expect(app.shows("id:catalog-list")).toBe(false);
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
 
   await app.press("id:catalog-toggle");
   await app.waitUntil(() => app.shows("id:catalog-list"), { timeout: 10000 });
+  const catalogTree = app.layoutTree();
+  for (const entry of AGENT_CATALOG) {
+    expect(layoutHasCanvas(catalogTree, `engine-mark-${entry.entry}`)).toBe(true);
+  }
   expect(app.accessibility("id:catalog-item-claude")).toMatchObject({ label: "Claude Code，原生 SDK" });
   expect(app.accessibility("id:catalog-item-dsh")).toMatchObject({
     label: "DeepSeek Harness，原生 SDK / ACP",
@@ -116,4 +140,33 @@ test("empty discovery shows the curated six and keeps the 26-item catalog collap
 
   await app.press("id:catalog-toggle");
   await app.waitUntil(() => !app.shows("id:catalog-list"), { timeout: 10000 });
+});
+
+test("known harnesses resolve to distinct official icons and unknown entries fall back to initials", () => {
+  const official = ["claude", "omp", "agy", "qodercli", "copilot"];
+  const signatures = official.map((entry) => {
+    const icon = engineIcon(entry);
+    expect(icon.kind).toBe("official");
+    expect(icon.paths.length).toBeGreaterThan(0);
+    for (const glyph of icon.paths) {
+      expect(glyph.d.length).toBeGreaterThan(0);
+      expect(["nonzero", "evenodd"]).toContain(glyph.fillRule);
+    }
+    return icon.paths.map((glyph) => glyph.d).join("|");
+  });
+  expect(new Set(signatures).size).toBe(official.length);
+
+  const fallbackEntries = AGENT_CATALOG.filter((entry) => engineIcon(entry.entry).kind === "fallback");
+  expect(fallbackEntries.length).toBe(AGENT_CATALOG.length - 25);
+  for (const entry of fallbackEntries) {
+    const icon = engineIcon(entry.entry);
+    expect(icon.paths).toHaveLength(0);
+    expect(/^[A-Z]{1,2}$/.test(icon.initials ?? "")).toBe(true);
+  }
+
+  const unknown = engineIcon("missing-harness");
+  expect(unknown.kind).toBe("fallback");
+  expect(unknown.paths).toHaveLength(0);
+  expect(/^[A-Z]{1,2}$/.test(unknown.initials ?? "")).toBe(true);
+  expect(engineIcon("missing-harness").initials).toBe(unknown.initials);
 });
