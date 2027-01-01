@@ -6,6 +6,8 @@ import {
   DEFAULT_ASSISTANT_NAME,
   createDefaultWorkTemplateSnapshot,
 } from "../console-state-v3";
+import type { LoginState } from "../login";
+import type { UpdaterState } from "../updater";
 import { HubSettingsView } from "./HubSettingsView";
 import { WorkTemplatesView } from "./WorkTemplatesView";
 
@@ -25,6 +27,36 @@ const openModelCount = signal(0);
 const openFullCount = signal(0);
 const renamedLog = signal("none");
 const detailMode = signal(false);
+const unifiedSettings = signal(true);
+const petVisible = signal(true);
+const petToggleCount = signal(0);
+const loginState = signal<LoginState>("off");
+const loginToggleCount = signal(0);
+const checkCount = signal(0);
+const withdrawCount = signal(0);
+const measuredHeight = signal(0);
+
+const IDLE_UPDATER: UpdaterState = {
+  status: "idle",
+  lock: { appVersion: "0.1.0" },
+  updateVersion: null,
+  received: null,
+  total: null,
+  code: null,
+  reason: null,
+  rollback: null,
+  recovery: null,
+  recoveryCode: null,
+  recoveryReason: null,
+};
+const ERROR_UPDATER: UpdaterState = {
+  ...IDLE_UPDATER,
+  status: "error",
+  code: "ERR_REPLACE_FAILED",
+  reason: "the bundle could not be replaced",
+  recovery: "cancel",
+};
+const updaterState = signal<UpdaterState>(IDLE_UPDATER);
 
 const PROBE_BUTTON = "min-h-7 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-0.5";
 const PROBE_TEXT = "text-(length:--text-label) text-ink";
@@ -50,6 +82,16 @@ const PROBE_BUTTONS: readonly {
       }),
   },
   { testID: "probe-toggle-mindcore", label: "切换心智连接", onPress: () => mindcoreConnected.set(!mindcoreConnected()) },
+  {
+    testID: "probe-toggle-unified-settings",
+    label: "统一设置开关",
+    onPress: () => unifiedSettings.set(!unifiedSettings()),
+  },
+  {
+    testID: "probe-toggle-updater-error",
+    label: "更新错误态",
+    onPress: () => updaterState.set(updaterState().status === "error" ? IDLE_UPDATER : ERROR_UPDATER),
+  },
 ];
 
 mount(() => (
@@ -78,6 +120,9 @@ mount(() => (
         </Button>
         <Text class={PROBE_OUTPUT}>
           {`engine:${changeEngineCount()}|model:${openModelCount()}|full:${openFullCount()}`}
+        </Text>
+        <Text class={PROBE_OUTPUT}>
+          {`pet:${petToggleCount()}|login:${loginToggleCount()}|checks:${checkCount()}|withdraw:${withdrawCount()}|measured:${measuredHeight()}|updater:${updaterState().status}`}
         </Text>
       </View>
 
@@ -115,6 +160,47 @@ mount(() => (
             saveNotice.set("已保存模板快照。");
             snapshot.set({ ...snapshot(), dirtyCount: 0 });
           }}
+        />
+      ) : unifiedSettings() ? (
+        <HubSettingsView
+          assistantName={assistantName()}
+          engineName="OMP (oh-my-pi)"
+          catalogTier="catalog · 已就绪"
+          modelSummary="当前模型：default-high"
+          mindcoreLiveConnected={mindcoreConnected()}
+          detailMode={detailMode()}
+          login={loginState}
+          updater={{
+            updater: updaterState,
+            onCheckUpdate: () => {
+              checkCount.set(checkCount() + 1);
+              updaterState.set({ ...IDLE_UPDATER, status: "checking" });
+            },
+            onDownloadUpdate: () => {},
+            onRestartToUpdate: () => {},
+            onSettleUpdate: () => {},
+            onWithdrawUpdate: () => {
+              withdrawCount.set(withdrawCount() + 1);
+              updaterState.set(IDLE_UPDATER);
+            },
+          }}
+          onToggleLogin={() => {
+            loginToggleCount.set(loginToggleCount() + 1);
+            loginState.set(loginState() === "on" ? "off" : "on");
+          }}
+          petVisible={petVisible()}
+          onTogglePet={() => {
+            petToggleCount.set(petToggleCount() + 1);
+            petVisible.set(!petVisible());
+          }}
+          onMeasureContent={(height) => measuredHeight.set(Math.round(height))}
+          onRenameAssistant={(nextName) => {
+            assistantName.set(nextName);
+            renamedLog.set(nextName);
+          }}
+          onChangeEngine={() => changeEngineCount.set(changeEngineCount() + 1)}
+          onOpenModel={() => openModelCount.set(openModelCount() + 1)}
+          onOpenFullSettings={() => openFullCount.set(openFullCount() + 1)}
         />
       ) : (
         <HubSettingsView

@@ -258,64 +258,202 @@ test("imported templates read-only preview lives in detailMode and shows empty/p
   expect(app.texts()).toContain("• cross-qc-codex.md -> 安全审查交叉复核");
 });
 
-test("HubSettingsView validates empty rename, saves valid name, toggles Mindcore status, and invokes actions", async () => {
+test("HubSettingsView unified settings groups engine, model, nickname, appearance, pet, system, advanced and license controls in a 760px column", async () => {
   const app = await ready();
-
   await app.press("id:tab-settings");
-  await app.waitUntil(() => app.shows("id:hub-settings-view"), {
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:settings-unified-page"), { timeout: 10000 });
+
+  const page = app.layout("id:settings-unified-page");
+  expect(page).not.toBeNull();
+  expect(page!.width).toBeLessThanOrEqual(760);
+  expect(page!.width).toBeGreaterThan(600);
+  expect(page!.x).toBeGreaterThan(40);
+
+  for (const id of [
+    "id:settings-workbench-section",
+    "id:settings-appearance-section",
+    "id:settings-system-section",
+    "id:settings-advanced-section",
+    "id:settings-license-section",
+  ]) {
+    expect(app.shows(id)).toBe(true);
+  }
+  for (const id of [
+    "id:settings-persona-card",
+    "id:settings-engine-card",
+    "id:settings-appearance-card",
+    "id:settings-appearance-swatches",
+    "id:settings-mindcore-card",
+    "id:settings-window-card",
+  ]) {
+    expect(app.shows(id)).toBe(false);
+  }
+
+  const joined = () => app.texts().join("\n");
+  for (const text of [
+    "小星与工作台",
+    "外观与快捷键",
+    "系统",
+    "高级 / 开发者选项 (L2)",
+    "第三方许可 · DesignMe MIT",
+    "OMP (oh-my-pi)",
+    "当前模型：default-high",
+    "晨星柔光 · Factory Soft",
+    "深色",
+    "⌥ ⌘ P",
+    "⌥ ⌘ M",
+    "暂时未实时同步",
+  ]) {
+    expect(joined()).toContain(text);
+  }
+  expect(joined()).not.toContain("曜石黑");
+  expect(joined()).not.toContain("窗口安排：主窗口加一个小桌宠");
+  expect(joined()).not.toContain("已按团队推荐安排。");
+  expect(joined()).not.toContain("designme.dev");
+  expectCleanCopy(app.texts());
+
+  // Boss Layer 1 can change the engine, pick a model and manage memory.
+  expect(app.enabled("id:settings-change-engine")).toBe(true);
+  await app.press("id:settings-change-engine");
+  await app.press("id:settings-open-model");
+  await app.press("id:settings-open-full");
+  await app.waitUntil(() => app.texts().includes("engine:1|model:1|full:1"), { timeout: 10000 });
+
+  // Pet overlay switch and shortcut hint.
+  expect(app.accessibility("id:settings-pet-toggle")).toMatchObject({
+    role: "switch",
+    checked: "true",
+  });
+  await app.press("id:settings-pet-toggle");
+  await app.waitUntil(() => app.accessibility("id:settings-pet-toggle")?.checked === "false", {
+    timeout: 10000,
+  });
+  expect(joined()).toContain("使用快捷键随时唤出小星");
+  await app.waitUntil(
+    () => app.texts().some((text) => /^pet:1\|login:0\|checks:0\|withdraw:0\|measured:[1-9]\d*\|updater:idle$/.test(text)),
+    { timeout: 10000 },
+  );
+
+  // Rename validation and save.
+  await app.clear("id:settings-name-input");
+  await app.paste("id:settings-name-input", { text: "   " });
+  await app.press("id:settings-name-save");
+  await app.waitUntil(() => app.shows("id:settings-name-error"), { timeout: 10000 });
+  expect(app.texts()).toContain("名字不能为空");
+  expect(app.texts()).toContain("renamed:none");
+  await app.clear("id:settings-name-input");
+  await app.paste("id:settings-name-input", { text: "星河" });
+  await app.press("id:settings-name-save");
+  await app.waitUntil(() => app.texts().includes("renamed:星河"), { timeout: 10000 });
+  expect(app.shows("id:settings-name-saved")).toBe(true);
+
+  // System: update check, error badge, and start-at-login.
+  await app.scroll("id:hub-settings-view", 400);
+  expect(joined()).toContain("尚未检查更新。");
+  expect(app.texts()).toContain("已关闭");
+  await app.press("id:update-action");
+  await app.waitUntil(() => app.texts().some((text) => text.includes("checks:1")), { timeout: 10000 });
+  expect(joined()).toContain("正在检查更新…");
+  await app.press("id:probe-toggle-updater-error");
+  await app.waitUntil(() => app.shows("id:update-error"), { timeout: 10000 });
+  expect(app.texts()).toContain("更新未完成，自动清理也未完成。");
+  await app.press("id:update-action");
+  await app.waitUntil(() => app.texts().some((text) => text.includes("withdraw:1")), { timeout: 10000 });
+  expect(app.shows("id:update-error")).toBe(false);
+  await app.press("id:login");
+  await app.waitUntil(() => app.texts().some((text) => text.includes("|login:1|")), {
+    timeout: 10000,
+  });
+  expect(app.texts("id:login-state")).toEqual(["已开启"]);
+  expect(app.texts()).toContain("关闭开机启动");
+
+  // Advanced section holds hc label sync and the memory service row.
+  expect(app.shows("id:settings-hc-label-sync")).toBe(false);
+  expect(joined()).not.toContain("默认自动同步至 hc label");
+  await app.press("id:settings-advanced-toggle");
+  await app.waitUntil(() => app.shows("id:settings-hc-label-sync"), { timeout: 10000 });
+  expect(app.texts()).toContain("默认自动同步至 hc label");
+  expect(joined()).toContain("mindcore-mcp · stdio");
+  expect(app.shows("id:settings-mindcore-status")).toBe(true);
+  expect(app.accessibility("id:settings-hc-label-sync")).toMatchObject({
+    role: "switch",
+    checked: "true",
+  });
+  await app.press("id:settings-hc-label-sync");
+  await app.waitUntil(() => app.accessibility("id:settings-hc-label-sync")?.checked === "false", {
     timeout: 10000,
   });
 
-  for (const id of ["id:settings-persona-card", "id:settings-engine-card", "id:settings-appearance-card", "id:settings-appearance-swatches", "id:settings-mindcore-card", "id:settings-window-card"]) {
+  // Mindcore live status flip: Layer 1 boss status, then Layer 2 expert status.
+  await app.press("id:probe-toggle-mindcore");
+  await app.waitUntil(() => joined().includes("实时同步已就绪"), { timeout: 10000 });
+  await app.press("id:toggle-detail-mode");
+  await app.waitUntil(() => joined().includes("实时连接已就绪"), { timeout: 10000 });
+  expect(app.texts()).toContain("驱动与设置");
+  expect(joined()).toContain("Mindcore 0.6.2");
+
+  // MIT license disclosure.
+  expect(app.shows("id:appearance-license")).toBe(false);
+  await app.press("id:appearance-license-toggle");
+  await app.waitUntil(() => app.shows("id:appearance-license"), { timeout: 10000 });
+  expect(joined()).toContain("Copyright (c) 2026 DesignMe");
+  expect(joined()).toContain("第三方许可 · DesignMe MIT");
+  expect(joined()).not.toContain("designme.dev");
+  expect(joined()).not.toContain("查看 MIT 许可");
+});
+
+test("HubSettingsView keeps the legacy L1/L2 layout when no new optional props are supplied", async () => {
+  const app = await ready();
+  await app.press("id:tab-settings");
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  await app.press("id:probe-toggle-unified-settings");
+  await app.waitUntil(() => app.shows("id:settings-persona-card"), { timeout: 10000 });
+
+  expect(app.shows("id:settings-unified-page")).toBe(false);
+  for (const id of [
+    "id:settings-persona-card",
+    "id:settings-hc-label-sync",
+    "id:settings-engine-card",
+    "id:settings-appearance-card",
+    "id:settings-appearance-swatches",
+    "id:settings-mindcore-card",
+    "id:settings-window-card",
+  ]) {
     expect(app.shows(id)).toBe(true);
   }
-  for (const id of ["id:settings-engine-name", "id:settings-model-summary", "id:settings-change-engine", "id:settings-open-model"]) {
+  for (const id of ["id:settings-engine-name", "id:settings-model-summary", "id:settings-change-engine", "id:settings-open-model", "id:settings-pet-toggle"]) {
     expect(app.shows(id)).toBe(false);
   }
   for (const text of ["偏好设置", "外观", "曜石黑", "项目偏好与经验", "暂时未实时同步", "窗口安排：主窗口加一个小桌宠"]) {
     expect(app.texts()).toContain(text);
   }
-  for (const absent of ["无需手动调整", "重新交代", "Mindcore", "引擎", "模型"]) {
-    expect(app.texts().join("\n")).not.toContain(absent);
-  }
   expectCleanCopy(app.texts());
 
-  // Empty name validation
+  await app.press("id:settings-hc-label-sync");
+  await app.waitUntil(() => app.accessibility("id:settings-hc-label-sync")?.checked === "false", {
+    timeout: 10000,
+  });
+
   await app.clear("id:settings-name-input");
   await app.paste("id:settings-name-input", { text: "   " });
   await app.press("id:settings-name-save");
-  await app.waitUntil(() => app.shows("id:settings-name-error"), {
-    timeout: 10000,
-  });
+  await app.waitUntil(() => app.shows("id:settings-name-error"), { timeout: 10000 });
   expect(app.texts()).toContain("名字不能为空");
-  expect(app.texts()).toContain("renamed:none");
-
-  // Valid name save
   await app.clear("id:settings-name-input");
   await app.paste("id:settings-name-input", { text: "星河" });
   await app.press("id:settings-name-save");
-  await app.waitUntil(() => app.texts().includes("renamed:星河"), {
-    timeout: 10000,
-  });
+  await app.waitUntil(() => app.texts().includes("renamed:星河"), { timeout: 10000 });
   expect(app.shows("id:settings-name-saved")).toBe(true);
 
-  // Mindcore live status flip: Layer 1 boss status, then Layer 2 expert status.
   await app.press("id:probe-toggle-mindcore");
-  await app.waitUntil(() => app.texts().includes("实时同步已就绪"), {
-    timeout: 10000,
-  });
+  await app.waitUntil(() => app.texts().includes("实时同步已就绪"), { timeout: 10000 });
   await app.press("id:toggle-detail-mode");
-  await app.waitUntil(() => app.texts().includes("实时连接已就绪"), {
-    timeout: 10000,
-  });
-  expect(app.texts()).toContain("驱动与设置");
+  await app.waitUntil(() => app.texts().includes("驱动与设置"), { timeout: 10000 });
   expect(app.texts().join("\n")).toContain("Mindcore 0.6.2");
-  expect(app.texts().join("\n")).toContain("引擎");
-  expect(app.texts().join("\n")).toContain("模型");
   expect(app.shows("id:settings-engine-name")).toBe(true);
   expect(app.shows("id:settings-model-summary")).toBe(true);
 
-  // Action buttons
   await app.press("id:settings-change-engine");
   await app.press("id:settings-open-model");
   await app.press("id:settings-open-full");
