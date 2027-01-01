@@ -48,7 +48,7 @@ import {
   tangentAngleAt,
 } from "./canvas-routing";
 import type { EdgeSide, Point, Rect, RouteGeometry } from "./canvas-routing";
-import { DecorativeGlyph } from "./OnboardingView";
+import { DecorativeGlyph } from "./ui-primitives";
 
 export type SceneRendererId = "factory-soft-dashboard" | "plain-list" | (string & {});
 

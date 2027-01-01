@@ -2,7 +2,7 @@ import { Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { stripMstarIntentBlock } from "../console-state-copy";
 import type { L2DecisionCardItem, L2DeliveryFeedback } from "../console-state-v3";
-import { DecorativeGlyph } from "./OnboardingView";
+import { DecorativeGlyph } from "./ui-primitives";
 
 interface L2DecisionCardProps {
   readonly card: L2DecisionCardItem;

@@ -112,7 +112,7 @@ test("rail selection switches modules, updates active highlight, and toggles pet
   expect(app.shows("id:rail-active-bar-canvas")).toBe(false);
   expect(app.texts("id:console-header-title")).toEqual(["项目与仓库"]);
 
-  await app.press("id:repo-panel-close");
+  await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
   expect(app.accessibility("id:rail-item-canvas")).toMatchObject({ selected: true });
 

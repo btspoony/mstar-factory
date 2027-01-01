@@ -14,7 +14,7 @@ import type { FactoryExecResult } from "../factory-exec";
 import type { SingleProcessHub } from "../single-process-hub";
 import { L2DecisionCard } from "./L2DecisionCard";
 import { MemoryPanel, type MemoryPanelProps } from "./MemoryPanel";
-import { DecorativeGlyph } from "./OnboardingView";
+import { DecorativeGlyph } from "./ui-primitives";
 import {
   bossRoleLabel,
   bossStatusLabel,

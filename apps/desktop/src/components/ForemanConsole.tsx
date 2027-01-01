@@ -158,7 +158,7 @@ import {
   type ExternalTerminalTailView,
   type NodeInspectorDrawerTab,
 } from "./NodeInspectorDrawer";
-import { DecorativeGlyph } from "./OnboardingView";
+import { DecorativeGlyph } from "./ui-primitives";
 import { RepoMountPanel } from "./RepoMountPanel";
 import { DEFAULT_PET_SKIN_RENDERER, DEFAULT_PET_THEMES } from "./pet-skin";
 import { WorkbenchRail } from "./WorkbenchRail";
@@ -864,6 +864,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   } | null>(null);
 
   const templateSnapshot = signal<WorkTemplateSnapshot>(createDefaultWorkTemplateSnapshot());
+  const savedTemplateSnapshot = signal<WorkTemplateSnapshot | null>(null);
   const templateSaveNotice = signal<string | null>(null);
 
   const creating = signal(false);
@@ -1179,15 +1180,20 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       .then((loaded) => {
         if (stale || props.hub !== hub) return;
         untracked(() => {
-          templateSnapshot.set(
-            loaded.roleCards.length > 0 ? loaded : createDefaultWorkTemplateSnapshot(),
-          );
+          const snapshot =
+            loaded.roleCards.length > 0 ? loaded : createDefaultWorkTemplateSnapshot();
+          templateSnapshot.set(snapshot);
+          savedTemplateSnapshot.set(snapshot);
           templateSaveNotice.set(null);
         });
       })
       .catch(() => {
         if (stale || props.hub !== hub) return;
-        untracked(() => templateSnapshot.set(createDefaultWorkTemplateSnapshot()));
+        untracked(() => {
+          const snapshot = createDefaultWorkTemplateSnapshot();
+          templateSnapshot.set(snapshot);
+          savedTemplateSnapshot.set(snapshot);
+        });
       });
     return () => {
       stale = true;
@@ -3077,9 +3083,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (disposed || props.hub !== hub) return;
     templateSaveNotice.set(res.message);
     if (res.ok) {
+      const saved = { ...current, dirtyCount: 0 };
+      savedTemplateSnapshot.set(saved);
       const latest = templateSnapshot();
       if (latest === current) {
-        templateSnapshot.set({ ...current, dirtyCount: 0 });
+        templateSnapshot.set(saved);
       } else {
         templateSnapshot.set({
           ...latest,
@@ -3087,6 +3095,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         });
       }
     }
+  };
+
+  const discardTemplateChanges = (): void => {
+    const saved = savedTemplateSnapshot();
+    if (saved === null) return;
+    templateSnapshot.set({ ...saved, dirtyCount: 0 });
+    templateSaveNotice.set(null);
   };
 
   const openMStarViewDeepLink = async (input: {
@@ -4311,11 +4326,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       return (
         <WorkTemplatesView
           snapshot={templateSnapshot()}
+          savedSnapshot={savedTemplateSnapshot()}
+          onDiscardChanges={discardTemplateChanges}
           onChangeRoleCard={updateRoleCard}
           onChangeLeafRole={updateLeafRole}
           onSave={() => void saveTemplates()}
           saveNotice={templateSaveNotice()}
           detailMode={detailMode()}
+          engineCatalog={AGENT_CATALOG}
         />
       );
     }
@@ -4338,7 +4356,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               fillAssistantDraft(`新开工头推进项目「${projectName}」任务`, "已填入派活草稿，确认后发送");
               activeView.set("canvas");
             }}
-            onClose={() => selectModuleView("canvas")}
+            detailMode={detailMode()}
           />
         </View>
       );
@@ -4387,6 +4405,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           detailMode={detailMode()}
           hcLabelSyncEnabled={hcLabelSyncEnabled()}
           onChangeHcLabelSync={(enabled) => void changeHcLabelSync(enabled)}
+          login={props.login}
+          updater={props.updater}
+          onToggleLogin={props.onToggleLogin}
+          petVisible={petVisible()}
+          onTogglePet={props.onTogglePet}
+          onMeasureContent={props.onMeasureContent}
         />
       );
     }
@@ -4909,6 +4933,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         open={contextModalOpen()}
         assistantName={assistantName()}
         segments={contextSegments()}
+        detailMode={detailMode()}
         onClose={() => contextModalOpen.set(false)}
       />
       <ModelDrawer
@@ -4918,6 +4943,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         view={drawerView()}
         selected={props.modelSelection}
         onSelect={props.onSelectModel}
+        onRetry={openModelDrawer}
         onClose={closeModelDrawer}
       />
       <EngineSwitcher

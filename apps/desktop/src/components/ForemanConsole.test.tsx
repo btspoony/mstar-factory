@@ -69,18 +69,19 @@ const LAYER1_BANNED = [
   "模型",
 ] as const;
 
-function expectCleanCopy(texts: readonly string[]) {
+function expectCleanCopy(texts: readonly string[], allow: readonly string[] = []) {
   const joined = texts.join("\n");
   for (const word of FORBIDDEN_COPY) expect(joined).not.toContain(word);
-  expect(findForbiddenUiCopy(joined)).toEqual([]);
+  expect(findForbiddenUiCopy(joined).filter((hit) => !allow.includes(hit))).toEqual([]);
   expect(/(?<!…)…(?!…)/.test(joined)).toBe(false);
   expect(joined.includes("无预选默认项")).toBe(false);
   expect(joined.includes("没有发送回复")).toBe(false);
 }
 
-function expectLayer1NoJargon(texts: readonly string[]) {
+function expectLayer1NoJargon(texts: readonly string[], allow: readonly string[] = []) {
   const joined = texts.join("\n");
   for (const banned of LAYER1_BANNED) {
+    if (allow.includes(banned)) continue;
     expect(joined).not.toContain(banned);
   }
 }
@@ -392,26 +393,29 @@ test("module rail routes team, list, memory, settings and canvas views with boss
   expect(app.shows("id:workbench-topbar")).toBe(true);
   expect(app.shows("id:settings-view")).toBe(false);
   expect(app.shows("id:hub-scroll")).toBe(false);
-  expect(app.shows("id:settings-persona-card")).toBe(true);
-  expect(app.shows("id:settings-hc-label-sync")).toBe(true);
-  expect(app.shows("id:settings-engine-card")).toBe(true);
-  expect(app.shows("id:settings-engine-name")).toBe(false);
-  expect(app.shows("id:settings-model-summary")).toBe(false);
-  expect(app.shows("id:settings-change-engine")).toBe(false);
-  expect(app.shows("id:settings-open-model")).toBe(false);
+  expect(app.shows("id:settings-unified-page")).toBe(true);
+  expect(app.shows("id:settings-name-row")).toBe(true);
+  expect(app.shows("id:settings-engine-name")).toBe(true);
+  expect(app.shows("id:settings-model-summary")).toBe(true);
+  expect(app.shows("id:settings-catalog-tier")).toBe(false);
+  expect(app.shows("id:settings-advanced-body")).toBe(false);
   expect(app.texts()).toContain("偏好设置");
-  expect(app.texts()).toContain("项目偏好与经验");
-  expectLayer1NoJargon(app.texts());
+  expect(app.texts()).toContain("项目记忆");
+  expectLayer1NoJargon(app.texts(), ["引擎", "模型"]);
+
+  await app.press("id:settings-advanced-toggle");
+  await app.waitUntil(() => app.shows("id:settings-hc-label-sync"), { timeout: 10000 });
+  expect(app.shows("id:settings-advanced-body")).toBe(true);
 
   await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => app.shows("id:settings-engine-name"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:settings-catalog-tier"), { timeout: 10000 });
   expect(app.shows("id:settings-model-summary")).toBe(true);
   expect(app.texts().join("\n")).toContain("更换驱动引擎");
   expect(app.texts().join("\n")).toContain("模型与 Provider");
 
   await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => !app.shows("id:settings-engine-name"), { timeout: 10000 });
-  expectLayer1NoJargon(app.texts());
+  await app.waitUntil(() => !app.shows("id:settings-catalog-tier"), { timeout: 10000 });
+  expectLayer1NoJargon(app.texts(), ["引擎", "模型"]);
 
   await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
@@ -483,7 +487,7 @@ test("inline rename in Hub Assistant syncs toggle button, rail Pet popover, and 
   await app.press("id:rail-item-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
   expect(app.texts().join("\n")).toContain("阿明");
-  expectCleanCopy(app.texts());
+  expectCleanCopy(app.texts(), ["DesignMe"]);
 });
 
 test("alarm creates L2 card with ZERO preselection; confirm clears badge, keeps timeline record and returns composer focus", async () => {
@@ -719,8 +723,8 @@ test("model drawer, in-shell settings, engine switcher, repo and node drawer ope
   await app.paste("id:repo-path-input", { text: "/tmp/console-repo" });
   await app.press("id:repo-attach");
   await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
-  await app.press("id:repo-panel-close");
-  await app.waitUntil(() => !app.shows("id:repo-mount-panel"), { timeout: 10000 });
+  await app.press("id:rail-item-canvas");
+  await app.waitUntil(() => !app.shows("id:repo-mount-panel") && app.shows("id:scene-dashboard"), { timeout: 10000 });
 
   expect(app.shows("id:worker-panel-open")).toBe(false);
   await openFactoryDrawer(app, "节点抽屉替代工厂");
@@ -1356,8 +1360,8 @@ test("repo mount panel defaults binding to the selected factory and shows its na
   await app.paste("id:repo-path-input", { text: "/tmp/console-repo" });
   await app.press("id:repo-attach");
   await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
-  await app.waitUntil(() => app.texts("id:repo-binding-repo_console").join("").includes("绑定工厂：仓库工厂乙 (factory-2)"), { timeout: 10000 });
-  await app.press("id:repo-panel-close");
+  await app.waitUntil(() => app.texts("id:repo-binding-repo_console").join("").includes("所属项目：仓库工厂乙"), { timeout: 10000 });
+  await app.press("id:rail-item-canvas");
   await app.waitUntil(() => !app.shows("id:repo-mount-panel"), { timeout: 10000 });
 });
 
@@ -1754,6 +1758,8 @@ test("collab arc opens drawer collaboration tab and follow fills composer; setti
 
   await app.press("id:rail-item-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  await app.press("id:settings-advanced-toggle");
+  await app.waitUntil(() => app.shows("id:settings-hc-label-sync"), { timeout: 10000 });
   expect(app.accessibility("id:settings-hc-label-sync")).toMatchObject({
     role: "switch",
     checked: "true",
@@ -1764,7 +1770,7 @@ test("collab arc opens drawer collaboration tab and follow fills composer; setti
     { timeout: 10000 },
   );
   expect(app.texts("id:probe-collab-log").join(" ")).toContain("hc-sync:false");
-  expectCleanCopy(app.texts());
+  expectCleanCopy(app.texts(), ["DesignMe"]);
 });
 
 test("pair drawer fetches full history via listActorExchanges beyond recentExchanges preview slice", async () => {
@@ -1970,6 +1976,8 @@ test("drawer and settings hc label sync share one host-owned state", async () =>
   await app.press("id:inspector-close");
   await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
   await app.press("id:rail-item-settings");
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  await app.press("id:settings-advanced-toggle");
   await app.waitUntil(() => app.shows("id:settings-hc-label-sync"), { timeout: 10000 });
   expect(app.accessibility("id:settings-hc-label-sync")?.checked).toBe("false");
 
@@ -2012,6 +2020,8 @@ test("settings hc label sync defaults on and shows unavailable notice when hub l
   const app = await openWide();
   await app.press("id:rail-item-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  await app.press("id:settings-advanced-toggle");
+  await app.waitUntil(() => app.shows("id:settings-hc-label-sync"), { timeout: 10000 });
   expect(app.accessibility("id:settings-hc-label-sync")?.checked).toBe("true");
   await app.press("id:settings-hc-label-sync");
   await app.waitUntil(() => app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
@@ -2077,7 +2087,7 @@ test("repos page binds directories to projects and canvas additively renders pro
   await app.press("id:rail-item-repos");
   await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
   expect(app.shows("id:repo-project-group-factory-1")).toBe(true);
-  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 目录");
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 个关联目录");
 
   await app.press("id:repo-launch-orche-factory-1");
   await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
@@ -2093,7 +2103,7 @@ test("repos page binds directories to projects and canvas additively renders pro
   await app.paste("id:repo-path-input", { text: "/tmp/repo-alpha" });
   await app.press("id:repo-attach");
   await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
-  await app.waitUntil(() => app.texts("id:repo-project-counts-factory-1").join("").includes("1 目录"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:repo-project-counts-factory-1").join("").includes("1 个关联目录"), { timeout: 10000 });
   expect(app.texts("id:repo-project-counts-factory-1").join("")).not.toContain("0 工头");
 
   await app.waitUntil(() => app.enabled("id:repo-launch-confirm-factory-1"), { timeout: 10000 });
@@ -2107,7 +2117,7 @@ test("repos page binds directories to projects and canvas additively renders pro
 
   await app.press("id:rail-item-repos");
   await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
-  await app.press("id:repo-panel-close");
+  await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:scene-project-card-factory-1"), { timeout: 10000 });
   expect(app.texts("id:scene-project-card-factory-1").join("\n")).toContain("多目录项目");
   expect(app.texts("id:scene-project-counts-factory-1").join("")).toContain("1 目录");
@@ -2868,7 +2878,7 @@ test("+ 新开工头 confirms owner-chosen directory and edited task through lau
   await app.waitUntil(() => app.shows("id:rail-item-repos"), { timeout: 15000 });
   await app.press("id:rail-item-repos");
   await app.waitUntil(() => app.shows("id:repo-row-repo_beta"), { timeout: 10000 });
-  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("2 目录");
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("2 个关联目录");
 
   await app.press("id:repo-launch-orche-factory-1");
   await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });

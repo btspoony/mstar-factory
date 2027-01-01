@@ -1,7 +1,7 @@
 import { Scroll, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { bossRoleLabel, bossStatusLabel } from "../console-state-copy";
-import { DecorativeGlyph } from "./OnboardingView";
+import { DecorativeGlyph } from "./ui-primitives";
 import {
   formatNodeHeading,
   type CanvasNodeItem,

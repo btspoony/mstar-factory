@@ -12,7 +12,7 @@ import {
   type L2DecisionCardItem,
 } from "../console-state-v3";
 import { L2DecisionCard } from "./L2DecisionCard";
-import { DecorativeGlyph } from "./OnboardingView";
+import { DecorativeGlyph } from "./ui-primitives";
 
 export interface HubAssistantL1Item extends HubL1BriefMessage {
   readonly title?: string;
