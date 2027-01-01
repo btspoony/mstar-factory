@@ -1,6 +1,6 @@
 ---
 kind: "principles"
-sync_commit: "63b6df03bb061ea77c992bf1673f3c0d4912b21f"
+sync_commit: "4227fe7f38069fe568c8e95e32635d8e6632d3fb"
 covered_paths:
   - ".agents/AGENTS.md"
   - "DESIGN.md"
