@@ -2,6 +2,7 @@ import { Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { stripMstarIntentBlock } from "../console-state-copy";
 import type { L2DecisionCardItem, L2DeliveryFeedback } from "../console-state-v3";
+import { DecorativeGlyph } from "./ui-primitives";
 
 interface L2DecisionCardProps {
   readonly card: L2DecisionCardItem;
@@ -95,7 +96,7 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
     return (
       <View
         testID={`l2-feedback-${props.card.id}`}
-        class={`gap-1.5 rounded-(--radius-sm) border px-2.5 py-2 ${fb.state === "failed" ? "border-danger bg-surface" : fb.state === "delivered" ? "border-edge bg-surface" : "border-edge bg-surface-raised"}`}
+        class={`gap-1.5 rounded-(--radius-sm) px-2.5 py-2 ${fb.state === "failed" ? "bg-surface" : fb.state === "delivered" ? "bg-surface" : "bg-surface-raised"}`}
       >
         <Text testID={`l2-feedback-text-${props.card.id}`} class={`text-(length:--text-label) font-semibold ${toneText}`}>
           {fb.text}
@@ -131,13 +132,18 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
       <View class="flex-row items-center justify-between gap-2">
         <View class={`rounded-(--radius-full) border px-2 py-0.5 ${pillClass()}`}>
           <Text class={`text-(length:--text-label) font-semibold ${pillTextClass()}`}>
-            {isResolved()
-              ? "✓ 已记录拍板"
-              : detailMode()
-                ? displayText(props.card.badge)
-                : isBlocked()
-                  ? "卡住了"
-                  : "等你拿主意"}
+            {isResolved() ? (
+              <>
+                <DecorativeGlyph glyph="✓" />
+                {" 已记录拍板"}
+              </>
+            ) : detailMode() ? (
+              displayText(props.card.badge)
+            ) : isBlocked() ? (
+              "卡住了"
+            ) : (
+              "等你拿主意"
+            )}
           </Text>
         </View>
         {!props.compact && props.onJumpNode ? (
@@ -155,7 +161,7 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
         {displayText(props.card.title)}
       </Text>
 
-      <View class="gap-1 rounded-(--radius-sm) border border-edge bg-surface p-2">
+      <View class="gap-1 rounded-(--radius-sm) bg-surface p-2">
         <SpecRow label="动作" value={displayText(props.card.action)} />
         <SpecRow label="目标" value={displayText(props.card.target)} />
         <SpecRow label="范围" value={displayText(props.card.scope)} />
@@ -181,7 +187,7 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
       {isResolved() ? (
         <View
           testID={`l2-record-${props.card.id}`}
-          class="gap-1 rounded-(--radius-sm) border border-positive bg-surface px-3 py-2"
+          class="gap-1 rounded-(--radius-sm) bg-surface px-3 py-2"
         >
           <Text class="text-(length:--text-label) font-semibold text-positive">
             {`决策记录（${props.card.resolvedAt ?? "已记录"}）：已选「${pickedLabel()}」`}
@@ -210,7 +216,7 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
                   role="radio"
                   accessibilityState={{ checked: picked() }}
                   onPress={() => props.onSelectOption(props.card.id, opt.id)}
-                  class={`w-full flex-row items-start gap-2 rounded-(--radius-sm) border px-2.5 py-2 text-left ${focusRing} ${
+                  class={`w-full flex-row items-start gap-2 rounded-(--radius-sm) border px-2.5 py-2 text-left hover:bg-surface-hover ${focusRing} ${
                     picked() ? "border-accent bg-bubble" : "border-edge bg-surface"
                   }`}
                 >

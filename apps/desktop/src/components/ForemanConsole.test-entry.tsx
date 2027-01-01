@@ -1699,6 +1699,8 @@ const portsWithoutOpenUrl = buildTestPorts(false);
 
 let savedHub: SingleProcessHub | null = null;
 const settingsOpen = signal(false);
+const petVisible = signal(true);
+
 const consoleEngineName = signal("Claude Code");
 const switcherOpen = signal(false);
 const engineAlert = signal<string | null>(
@@ -1849,6 +1851,8 @@ function mountConsole(fullCapture: boolean, withV08Theme = false) {
   >
     <View class="relative h-full w-full">
       <ForemanConsole
+        petVisible={petVisible}
+        onTogglePet={() => petVisible.set(!petVisible())}
         hub={liveHub()}
         ports={omitOpenUrl() ? portsWithoutOpenUrl : portsWithOpenUrl}
         assistantName={assistantName()}
@@ -1924,6 +1928,13 @@ function mountConsole(fullCapture: boolean, withV08Theme = false) {
         class="text-(length:--text-label) text-ink-faint"
       >
         {`${exitLog().join(" ")} ${takeoverHubLog().map((item) => `同步态:${item}`).join(" ")} 终端数:${hcListCalls()} 订阅:${sceneSubCount()}/${sceneUnsubCount()} 快照:${takeoverSnapshotCalls()}`}
+      </Text>
+      <Text
+        testID="probe-pet-visible"
+        style={{ position: "absolute", left: 0, bottom: 66, opacity: 0, pointerEvents: "none" }}
+        class="text-(length:--text-label) text-ink-faint"
+      >
+        {`petVisible:${petVisible()}`}
       </Text>
       <Text
         testID="probe-refusal-state"

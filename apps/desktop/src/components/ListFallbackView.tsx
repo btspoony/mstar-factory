@@ -1,6 +1,7 @@
 import { Scroll, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { bossRoleLabel, bossStatusLabel } from "../console-state-copy";
+import { DecorativeGlyph } from "./ui-primitives";
 import {
   formatNodeHeading,
   type CanvasNodeItem,
@@ -17,11 +18,14 @@ interface ListFallbackViewProps {
   readonly onInspectNode: (nodeId: string, mode: "brief" | "mind") => void;
   readonly onTakeover: (address: string, factoryId: string, nodeId: string) => void;
   readonly onJumpL2: (cardId: string) => void;
+  readonly onCreateProject?: () => void;
+  readonly onReturnCanvas?: () => void;
 }
 
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
-const ROW_BUTTON = `min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-2 py-1 ${FOCUS_RING}`;
-const NARROW_ROW_BUTTON = `min-h-8 flex-1 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-2 py-1 ${FOCUS_RING}`;
+const ROW_BUTTON = `min-h-8 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-1.5 py-1 hover:bg-surface-hover ${FOCUS_RING}`;
+const NARROW_ROW_BUTTON = `min-h-8 flex-1 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-2 py-1 hover:bg-surface-hover ${FOCUS_RING}`;
+const ACTION_COL = "w-[132px] shrink-0 flex-row flex-nowrap items-center gap-1";
 
 const STATUS_SYMBOL: Readonly<Record<CanvasNodeStatus, string>> = {
   running: "●",
@@ -45,9 +49,7 @@ function StatusChip(props: {
     <View
       class={`flex-row items-center gap-1 self-start rounded-(--radius-full) border px-2 py-0.5 ${STATUS_TONE[props.status]}`}
     >
-      <Text accessibilityElementsHidden class="text-(length:--text-label)">
-        {STATUS_SYMBOL[props.status]}
-      </Text>
+      <DecorativeGlyph glyph={STATUS_SYMBOL[props.status]} class="text-(length:--text-label)" />
       <Text class="text-(length:--text-label) font-semibold">{props.label}</Text>
     </View>
   );
@@ -117,9 +119,7 @@ export function ListFallbackView(props: ListFallbackViewProps) {
           onPress={() => props.onTakeover(node.addr, row.cluster.id, node.id)}
           class={buttonClass}
         >
-          <Text class="text-(length:--text-label) text-ink-dim">
-            {narrow ? "接手" : "我来亲自接手"}
-          </Text>
+          <Text class="text-(length:--text-label) text-ink-dim">接手</Text>
         </Button>
         <Button
           testID={`list-mind-${node.id}`}
@@ -154,7 +154,7 @@ export function ListFallbackView(props: ListFallbackViewProps) {
             <StatusChip status={status} label={statusLabel} />
           </View>
           <Text class="text-(length:--text-label) text-ink-dim">
-            {`${role} · ${row.cluster.repoLabel} · 真实已耗时 ${elapsed}`}
+            {`${role} · ${row.cluster.repoLabel} · 已耗时 ${elapsed}`}
           </Text>
           {detailMode() && node !== null ? (
             <Text class="text-(length:--text-label) text-ink-faint">
@@ -202,7 +202,7 @@ export function ListFallbackView(props: ListFallbackViewProps) {
         <View class="min-w-0 flex-[0.7]">
           <Text class="text-(length:--text-label) text-ink-dim">{elapsed}</Text>
         </View>
-        <View class="min-w-0 flex-[1.5] flex-row flex-wrap items-center gap-1.5">
+        <View class={ACTION_COL}>
           {actionButtons(row, false)}
         </View>
       </View>
@@ -212,51 +212,45 @@ export function ListFallbackView(props: ListFallbackViewProps) {
   return (
     <Scroll testID="list-fallback-view" class="min-h-0 flex-1 bg-surface font-sans">
       <View class="gap-4 p-4 pb-20">
-        <View class="gap-1">
-          <Text class="text-(length:--text-heading) font-semibold text-ink">
-            清单视图
-          </Text>
-        </View>
-
         <View
           testID="list-pending-l2"
-          class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3.5"
+          class="overflow-hidden rounded-(--radius-md) bg-surface-raised"
         >
-          <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-            {detailMode()
-              ? `待拍板 L2 事项（${openL2Cards().length}）`
-              : `等你拿主意的事项（${openL2Cards().length}）`}
-          </Text>
+          <View class="px-3.5 pb-2 pt-3">
+            <Text class="text-(length:--text-label) font-semibold text-ink-faint">
+              {detailMode()
+                ? `待拍板 L2 事项（${openL2Cards().length}）`
+                : `等你拿主意的事项（${openL2Cards().length}）`}
+            </Text>
+          </View>
           {openL2Cards().length === 0 ? (
-            <View class="rounded-(--radius-sm) border border-positive bg-surface px-3 py-2">
+            <View class="border-t border-edge px-3.5 py-2.5">
               <Text class="text-(length:--text-label) text-positive">
                 {detailMode() ? "当前无待拍板 L2 决策卡。" : "当前没有等你拿主意的事项。"}
               </Text>
             </View>
           ) : (
-            <View class="gap-2">
-              {openL2Cards().map((card) => (
-                <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-sm) border border-edge bg-surface px-3 py-2">
-                  <View class="min-w-0 flex-1 gap-0.5">
-                    <Text class="text-(length:--text-label) font-semibold text-ink">
-                      {card.title}
-                    </Text>
-                    <Text class="text-(length:--text-label) text-ink-faint">
-                      {card.action}
-                    </Text>
-                  </View>
-                  <Button
-                    testID={`list-jump-l2-${card.id}`}
-                    onPress={() => props.onJumpL2(card.id)}
-                    class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-warn bg-surface-raised px-3 py-1 ${FOCUS_RING}`}
-                  >
-                    <Text class="text-(length:--text-label) font-semibold text-warn">
-                      去拍板
-                    </Text>
-                  </Button>
+            openL2Cards().map((card) => (
+              <View class="flex-row flex-wrap items-center justify-between gap-2 border-t border-edge px-3.5 py-2.5">
+                <View class="min-w-0 flex-1 gap-0.5">
+                  <Text class="text-(length:--text-label) font-semibold text-ink">
+                    {card.title}
+                  </Text>
+                  <Text class="text-(length:--text-label) text-ink-faint">
+                    {card.action}
+                  </Text>
                 </View>
-              ))}
-            </View>
+                <Button
+                  testID={`list-jump-l2-${card.id}`}
+                  onPress={() => props.onJumpL2(card.id)}
+                  class={`min-h-8 shrink-0 items-center justify-center rounded-(--radius-full) border border-warn bg-surface px-3 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-warn">
+                    去拍板
+                  </Text>
+                </Button>
+              </View>
+            ))
           )}
         </View>
 
@@ -283,19 +277,49 @@ export function ListFallbackView(props: ListFallbackViewProps) {
                   <Text class="min-w-0 flex-[0.9] text-(length:--text-label) font-semibold text-ink-faint">分支</Text>
                 </>
               ) : null}
-              <Text class="min-w-0 flex-[0.7] text-(length:--text-label) font-semibold text-ink-faint">真实已耗时</Text>
-              <Text class="min-w-0 flex-[1.5] text-(length:--text-label) font-semibold text-ink-faint">操作</Text>
+              <Text class="min-w-0 flex-[0.7] text-(length:--text-label) font-semibold text-ink-faint">已耗时</Text>
+              <Text class="w-[132px] shrink-0 text-(length:--text-label) font-semibold text-ink-faint">操作</Text>
             </View>
           )}
 
           {props.clusters.length === 0 ? (
-            <View class="rounded-(--radius-md) border border-edge bg-surface-raised px-3 py-6">
+            <View testID="list-empty-state" class="gap-2 bg-surface px-3 py-6">
+              <Text class="text-(length:--text-copy) font-semibold text-ink">还没有项目</Text>
               <Text class="text-(length:--text-label) text-ink-faint">
-                暂无项目或进行中的事项。
+                {props.onCreateProject !== undefined
+                  ? "从第一个项目开始，把目标和团队放在一起。"
+                  : "点击顶部「+ 新建项目」开始。"}
               </Text>
+              {props.onCreateProject !== undefined ? (
+                <Button
+                  testID="list-empty-create-project"
+                  onPress={() => props.onCreateProject?.()}
+                  class={`min-h-8 self-start items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 ${FOCUS_RING}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-primary-ink">+ 新建项目</Text>
+                </Button>
+              ) : null}
             </View>
           ) : (
             <View class={isNarrow() ? "gap-2.5" : ""}>
+              {rows().every((row) => row.node === null) ? (
+                <View testID="list-empty-state" class="gap-2 bg-surface px-3 py-4">
+                  <Text class="text-(length:--text-label) text-ink-faint">
+                    {props.onReturnCanvas !== undefined
+                      ? "项目里还没有进行中的事项，回到画布安排分工后再来看。"
+                      : "项目里还没有进行中的事项，稍后再来看。"}
+                  </Text>
+                  {props.onReturnCanvas !== undefined ? (
+                    <Button
+                      testID="list-empty-return-canvas"
+                      onPress={() => props.onReturnCanvas?.()}
+                      class={`min-h-8 self-start items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
+                    >
+                      <Text class="text-(length:--text-label) font-semibold text-accent">返回项目画布</Text>
+                    </Button>
+                  ) : null}
+                </View>
+              ) : null}
               {rows().map((row) => renderRow(row))}
             </View>
           )}

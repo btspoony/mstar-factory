@@ -180,6 +180,31 @@ test("PetDock syncs persona name from activity and prop while keeping 64 x 64", 
   await app.waitUntil(() => app.accessibility("id:pet-worker")?.label === "阿星桌宠，点击回到看板并查看待定事项", { timeout: 10000 });
 });
 
+test("PetDock entry links working, pending and renamed states through one discoverable button", async () => {
+  const app = await openPetDock();
+  await app.press("id:pet-activity-workers");
+  await app.waitUntil(() => app.accessibility("id:pet-worker")?.value === "2 个 Worker 运行中", {
+    timeout: 10000,
+  });
+  expect(app.shows("id:pet-working-badge")).toBe(true);
+  expect(app.accessibility("id:pet-worker")).toMatchObject({
+    role: "button",
+    label: "小星桌宠，点击回到看板并查看待定事项",
+  });
+
+  await app.press("id:pet-activity-renamed");
+  await app.waitUntil(() => app.accessibility("id:pet-worker")?.label === "星仔桌宠，点击回到看板并查看待定事项", {
+    timeout: 10000,
+  });
+  expect(app.accessibility("id:pet-worker")?.value).toBe("2 项待拍板 · 权限确认");
+  expect(app.shows("id:pet-badge")).toBe(true);
+  expect(app.shows("id:pet-working-badge")).toBe(false);
+  expect(app.layout("id:pet-worker")).toMatchObject({ width: 64, height: 64, clipped: false });
+
+  await app.press("id:pet-worker");
+  await app.waitUntil(() => app.texts().includes("opens:1"), { timeout: 10000 });
+});
+
 test("watchPetActivity aggregates openAlarms + outboxL2 + mstarView to count 3 and clears to 0", () => {
   const bus = createBus();
   let alarms: ForemanAlarm[] = [

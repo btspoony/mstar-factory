@@ -193,12 +193,30 @@ const SAMPLE_EVENTS: readonly SceneEventIR[] = [
   { id: "ev-1", kind: "actor_progressed", occurredAtMs: NOW - 1000, actorId: "a-orche", label: "首页布局已推进" },
 ];
 
+const EMPTY_IR: FactorySceneIR = {
+  schemaVersion: 1,
+  generatedAtMs: NOW,
+  machines: [],
+  factories: [],
+  actors: [],
+  exchanges: [],
+  recentExchanges: [],
+  decisions: [],
+  memories: [],
+  summary: {
+    activeFactories: 0, runningActors: 0, externalActors: 0, pendingDecisions: 0,
+    takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0,
+  },
+};
+
 const themeId = signal<SceneRendererId>("factory-soft-dashboard");
 const detailMode = signal(false);
 const useCustomTheme = signal(false);
 const actionLog = signal<readonly string[]>([]);
 const extraEvents = signal<readonly SceneEventIR[]>([]);
 const controlledSubActor = signal<string | null | undefined>(undefined);
+const emptyIr = signal(false);
+const controlledFocusAttention = signal(false);
 let emitSeq = 0;
 
 const record = (entry: string) => actionLog.set([...actionLog(), entry]);
@@ -362,6 +380,12 @@ function renderHarness() {
         <Button testID="btn-controlled-exit-sub" accessibilityLabel="宿主退出子画布" onPress={() => controlledSubActor.set(null)}>
           <Text class="text-(length:--text-label) text-ink">退子画布</Text>
         </Button>
+        <Button testID="btn-toggle-empty-ir" accessibilityLabel="切换空项目 IR" onPress={() => emptyIr.set(!emptyIr())}>
+          <Text class="text-(length:--text-label) text-ink">空项目</Text>
+        </Button>
+        <Button testID="btn-focus-attention" accessibilityLabel="宿主切换仅看需处理" onPress={() => controlledFocusAttention.set(!controlledFocusAttention())}>
+          <Text class="text-(length:--text-label) text-ink">需处理</Text>
+        </Button>
       </View>
       <Text testID="harness-meta" class="px-2 py-1 text-(length:--text-label) text-ink-faint">
         {`${CUSTOM_THEME.id}:${sceneRendererById(CUSTOM_THEME.id).label}`}
@@ -382,9 +406,13 @@ function renderHarness() {
         : (
           <SceneRendererSurface
             rendererId={themeId()}
-            ir={SAMPLE_IR}
+            ir={emptyIr() ? EMPTY_IR : SAMPLE_IR}
             events={allEvents()}
-            actions={{ ...ACTIONS, subCanvasActorId: controlledSubActor() }}
+            actions={{
+              ...ACTIONS,
+              subCanvasActorId: controlledSubActor(),
+              focusAttention: controlledFocusAttention(),
+            }}
             detailMode={detailMode()}
           />
         )}

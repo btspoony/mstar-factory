@@ -14,6 +14,7 @@ import type { FactoryExecResult } from "../factory-exec";
 import type { SingleProcessHub } from "../single-process-hub";
 import { L2DecisionCard } from "./L2DecisionCard";
 import { MemoryPanel, type MemoryPanelProps } from "./MemoryPanel";
+import { DecorativeGlyph } from "./ui-primitives";
 import {
   bossRoleLabel,
   bossStatusLabel,
@@ -344,18 +345,19 @@ const STATUS_PILL_TEXT: Readonly<Record<CanvasNodeStatus, string>> = {
 const PERMISSION_ROWS: readonly {
   readonly name: string;
   readonly grant: string;
+  readonly glyph?: string;
   readonly isHubOnly: boolean;
 }[] = [
-  { name: "recall", grant: "✓ 并发读", isHubOnly: false },
-  { name: "knowledge_read", grant: "✓ 并发读", isHubOnly: false },
-  { name: "capture", grant: "✓ 候选写", isHubOnly: false },
+  { name: "recall", grant: "并发读", glyph: "✓", isHubOnly: false },
+  { name: "knowledge_read", grant: "并发读", glyph: "✓", isHubOnly: false },
+  { name: "capture", grant: "候选写", glyph: "✓", isHubOnly: false },
   { name: "knowledge_write", grant: "仅 Hub 串行", isHubOnly: true },
 ];
 
 function KvRow(props: { readonly label: string; readonly value: string }) {
   return (
     <View class="flex-row items-start gap-2">
-      <Text class="w-20 shrink-0 text-(length:--text-label) text-ink-faint">
+      <Text style={{ numberOfLines: 1 }} class="shrink-0 text-(length:--text-label) text-ink-faint">
         {props.label}
       </Text>
       <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink">
@@ -629,19 +631,21 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     return { a: resolveAlias(pair.actorAId), b: resolveAlias(pair.actorBId) };
   };
 
-  const pairHeaderRoute = (): string => {
+  const pairHeaderRoute = (): { readonly from: string; readonly sym: string; readonly to: string } => {
     const pair = props.pair;
-    if (pair === null || pair === undefined) return "";
+    if (pair === null || pair === undefined) return { from: "", sym: "→", to: "" };
     const { a, b } = pairAliases();
     const list = scopedExchanges();
     const aTokens = actorTokensOf(pair.actorAId);
     const ab = list.some((record) => recordMatchesTokens(record, aTokens, "from"));
     const ba = list.some((record) => recordMatchesTokens(record, aTokens, "to"));
-    if (ab && !ba) return `@${a} → @${b}`;
-    if (ba && !ab) return `@${b} → @${a}`;
-    if (ab && ba) return `@${a} ⇄ @${b}`;
-    if (pair.bidirectional) return `@${a} ⇄ @${b}`;
-    return pair.latestDirection === "b_to_a" ? `@${b} → @${a}` : `@${a} → @${b}`;
+    if (ab && !ba) return { from: `@${a}`, sym: "→", to: `@${b}` };
+    if (ba && !ab) return { from: `@${b}`, sym: "→", to: `@${a}` };
+    if (ab && ba) return { from: `@${a}`, sym: "⇄", to: `@${b}` };
+    if (pair.bidirectional) return { from: `@${a}`, sym: "⇄", to: `@${b}` };
+    return pair.latestDirection === "b_to_a"
+      ? { from: `@${b}`, sym: "→", to: `@${a}` }
+      : { from: `@${a}`, sym: "→", to: `@${b}` };
   };
 
   const followTarget = (): { readonly alias: string; readonly actorId?: string } | null => {
@@ -811,7 +815,14 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
       return detailMode() ? props.mind.label : "项目偏好与经验";
     }
     if (showCollab() && props.pair != null) {
-      return pairHeaderRoute();
+      const route = pairHeaderRoute();
+      return (
+        <>
+          {`${route.from} `}
+          <DecorativeGlyph glyph={route.sym} />
+          {` ${route.to}`}
+        </>
+      );
     }
     if (props.node !== null) {
       return `${nodeRoleText(props.node)} · ${props.node.title}`;
@@ -991,10 +1002,10 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     return (
       <View
         testID="tool-call-update-section"
-        class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
+        class="gap-2"
       >
         <View class="flex-row items-center justify-between gap-2">
-          <Text class="text-(length:--text-label) font-semibold text-ink-dim">tool_call_update</Text>
+          <Text class="text-(length:--text-label) font-semibold text-ink-dim">最近工具调用</Text>
           <Text class="text-(length:--text-label) text-ink-faint">点击条目展开 diff</Text>
         </View>
         {calls.length === 0 ? (
@@ -1022,7 +1033,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               return (
                 <View
                   testID={`tool-call-${call.id}`}
-                  class="gap-1.5 rounded-(--radius-sm) border border-edge bg-surface-raised"
+                  class="gap-1.5 rounded-(--radius-sm) bg-surface"
                 >
                   <Button
                     testID={`tool-call-toggle-${call.id}`}
@@ -1055,7 +1066,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                     call.diff !== undefined && call.diff !== "" ? (
                       <View
                         testID={`tool-call-diff-${call.id}`}
-                        class="gap-0.5 rounded-(--radius-sm) border border-edge bg-code-bg px-2.5 py-1.5"
+                        class="gap-0.5 rounded-(--radius-sm) bg-code-bg px-2.5 py-1.5"
                       >
                         {call.diff.split("\n").map((line) => (
                           <Text
@@ -1100,9 +1111,9 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     return (
       <View
         testID="usage-view-section"
-        class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
+        class="gap-2"
       >
-        <Text class="text-(length:--text-label) font-semibold text-ink-dim">UsageView</Text>
+        <Text class="text-(length:--text-label) font-semibold text-ink-dim">用量</Text>
         <View class="gap-1">
           <View class="flex-row items-center justify-between gap-2">
             <Text class="text-(length:--text-label) text-ink">
@@ -1133,7 +1144,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             value={usage?.costUsd !== null && usage?.costUsd !== undefined ? `$${usage.costUsd}` : "—"}
           />
           <View class="flex-row items-start gap-2">
-            <Text class="w-20 shrink-0 text-(length:--text-label) text-ink-faint">
+            <Text style={{ numberOfLines: 1 }} class="shrink-0 text-(length:--text-label) text-ink-faint">
               resumeToken
             </Text>
             {token !== "" ? (
@@ -1157,13 +1168,192 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     );
   };
 
+  const isExternalActor = () =>
+    props.actor?.kind === "external_hc" || props.actor?.role === "external";
+
+  const actorIdentitySection = (node: CanvasNodeItem) => {
+    const drawerActorId = props.actor?.id ?? null;
+    return (
+      <View testID="actor-identity-section" class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+            身份与职责
+          </Text>
+          <Text class="text-(length:--text-label) text-ink-faint">
+            {props.actor?.machineId ?? node.factoryId}
+          </Text>
+        </View>
+        <View testID="identity-factory-section" class="gap-1.5">
+          <Text class="text-(length:--text-label) text-ink-faint">归属项目（共享项目记忆与团队分工）</Text>
+          <View class="flex-row flex-wrap gap-1.5">
+            {drawerFactoryChoices(props.factories, props.actor?.factoryId ?? null).map((choice) => {
+              const selected = identityFactoryDraft() === choice.id;
+              const testId = choice.id === null ? "identity-factory-none" : `identity-factory-${safeDomId(choice.id)}`;
+              return (
+                <Button
+                  testID={testId}
+                  accessibilityState={{ selected }}
+                  onPress={() => identityFactoryDraft.set(choice.id)}
+                  class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 hover:bg-surface-hover ${focusRing} ${
+                    selected ? "border-accent bg-bubble" : "border-edge bg-surface"
+                  }`}
+                >
+                  <Text class={`text-(length:--text-label) ${selected ? "font-semibold text-accent" : "text-ink-dim"}`}>
+                    {choice.label}
+                  </Text>
+                </Button>
+              );
+            })}
+          </View>
+        </View>
+        <View class="gap-1">
+          <Text class="text-(length:--text-label) text-ink-faint">@别名</Text>
+          <Input
+            testID="identity-alias-input"
+            accessibilityLabel="别名"
+            placeholder="例如：factory-lead"
+            value={identityAliasDraft()}
+            onChange={(event) => identityAliasDraft.set(event.value)}
+            class="min-h-8 w-full rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 text-(length:--text-label) text-ink"
+          />
+        </View>
+        <View class="gap-1">
+          <Text class="text-(length:--text-label) text-ink-faint">一句话职责</Text>
+          <Input
+            testID="identity-duty-input"
+            accessibilityLabel="一句话职责"
+            placeholder="例如：统筹 inbox 与跨项目协作"
+            value={identityDutyDraft()}
+            onChange={(event) => identityDutyDraft.set(event.value)}
+            onSubmit={() => void saveIdentity(node)}
+            class="min-h-8 w-full rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 text-(length:--text-label) text-ink"
+          />
+        </View>
+        {identityError() !== null ? (
+          <Text testID="identity-alias-error" class="text-(length:--text-label) text-danger">
+            {identityError()}
+          </Text>
+        ) : null}
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button
+            testID="identity-save"
+            disabled={identitySaving()}
+            onPress={() => void saveIdentity(node)}
+            class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 hover:bg-surface-hover disabled:opacity-40 ${focusRing}`}
+          >
+            <Text class="text-(length:--text-label) font-semibold text-ink">
+              {identitySaving() ? "保存中..." : "保存身份"}
+            </Text>
+          </Button>
+          {props.onOpenActorSubCanvas !== undefined && drawerActorId !== null ? (
+            <Button
+              testID="brief-open-subcanvas"
+              onPress={() => props.onOpenActorSubCanvas?.(drawerActorId)}
+              class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge px-2.5 py-1 hover:bg-surface-hover ${focusRing}`}
+            >
+              <View class="flex-row items-center gap-1">
+                <Text class="text-(length:--text-label) text-accent">进入专属子画布</Text>
+                <DecorativeGlyph glyph="↗" class="text-(length:--text-label) text-accent" />
+              </View>
+            </Button>
+          ) : null}
+        </View>
+        {identityNotice() !== null ? (
+          <Text testID="identity-save-notice" class="text-(length:--text-label) text-ink-dim">
+            {identityNotice()}
+          </Text>
+        ) : null}
+      </View>
+    );
+  };
+
+  const hcLabelSyncSection = () => (
+    <View testID="hc-label-sync-section" class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <View class="flex-row items-center gap-1">
+          <Text class="text-(length:--text-label) text-ink-dim">默认同步至 hc label：</Text>
+          <Text testID="hc-label-sync-status" class="text-(length:--text-label) font-semibold text-accent">
+            {hcLabelEnabled() ? "开启" : "关闭"}
+          </Text>
+        </View>
+        <View class="flex-row items-center gap-2">
+          <Button
+            testID="hc-label-sync-toggle"
+            onPress={() => void toggleHcLabelSync()}
+            class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface-raised px-2 py-0.5 hover:bg-surface-hover ${focusRing}`}
+          >
+            <Text class="text-(length:--text-label) text-ink-dim">
+              {hcLabelEnabled() ? "关闭" : "开启"}
+            </Text>
+          </Button>
+          {props.onOpenSettings !== undefined ? (
+            <Button
+              testID="hc-label-open-settings"
+              onPress={() => props.onOpenSettings?.()}
+              class={`min-h-7 items-center justify-center rounded-(--radius-sm) px-1.5 py-0.5 hover:bg-surface-hover ${focusRing}`}
+            >
+              <Text class="text-(length:--text-label) text-accent">去设置</Text>
+            </Button>
+          ) : null}
+        </View>
+      </View>
+      <Text class="text-(length:--text-label) text-ink-faint">
+        {props.actor?.hcLabelSynced !== undefined
+          ? props.actor.hcLabelSynced
+            ? "该节点已写入 mstar.alias / mstar.duty"
+            : "该节点尚未写入 mstar.alias / mstar.duty"
+          : hcLabelEnabled()
+            ? "已开启 · 自动写入 mstar.alias / mstar.duty"
+            : "已暂停 · 仅更新本地 mstar-store"}
+      </Text>
+      <View class="rounded-(--radius-sm) bg-code-bg px-2.5 py-1.5">
+        <Text class="text-(length:--text-label) text-ink-dim">
+          {`mstar.alias="${bareAlias(identityAliasDraft())}" · mstar.duty="${identityDutyDraft()}"`}
+        </Text>
+      </View>
+    </View>
+  );
+
+  const terminalTailSection = (node: CanvasNodeItem) => (
+    <View testID="external-terminal-tail-section" class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
+      <View class="flex-row items-center justify-between gap-2">
+        <Text class="text-(length:--text-label) font-semibold text-ink-dim">终端尾行</Text>
+        {props.onRefreshExternalTerminalTail !== undefined ? (
+          <Button
+            testID="external-terminal-tail-refresh"
+            onPress={() => props.onRefreshExternalTerminalTail?.()}
+            class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface-raised px-2.5 py-0.5 hover:bg-surface-hover ${focusRing}`}
+          >
+            <Text class="text-(length:--text-label) text-accent">刷新</Text>
+          </Button>
+        ) : null}
+      </View>
+      <View class="rounded-(--radius-sm) bg-code-bg px-2.5 py-1.5">
+        <Text
+          testID="external-terminal-tail-text"
+          class="text-(length:--text-label) font-mono text-ink-dim"
+        >
+          {terminalTailDisplayText(
+            props.externalTerminalTail,
+            props.externalTerminalTail == null ? node.snippet : undefined,
+          )}
+        </Text>
+      </View>
+    </View>
+  );
+
+  const nextActionText = (node: CanvasNodeItem): string => {
+    if (node.status === "blocked") return "处理当前阻塞后再继续推进。";
+    if (node.status === "done") return "核对结果后决定是否交付。";
+    if (node.status === "attention") return "查看待拍板事项并确认下一步。";
+    return "等待团队继续推进，需要时可补充指示调整方向。";
+  };
+
   const renderBriefBody = (node: CanvasNodeItem) => {
     const isBlocked = () => node.status === "blocked";
-    const drawerActorId = props.actor?.id ?? null;
     const filesText = () =>
       node.files.length > 0 ? node.files.join(", ") : "无";
-    const snippetText = () =>
-      node.snippet.length > 0 ? node.snippet : "[无输出]";
+    const actorAlias = bareAlias(props.actor?.alias ?? "");
     const diffText = () =>
       node.diff.length > 0 ? node.diff : "（无改动）";
 
@@ -1203,7 +1393,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             <Text class="text-(length:--text-label) font-semibold text-ink">
               默认只读 · 尚未认领
             </Text>
-            <Text class="text-(length:--text-label) leading-[20px] text-ink-dim">
+            <Text class="text-(length:--text-label) text-ink-dim">
               {`外部手动开启的终端禁止盲写。认领后允许小星直接向 @${bareAlias(props.actor.alias ?? "") || props.actor.id} 派活。`}
             </Text>
             <Button
@@ -1219,204 +1409,50 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           </View>
         ) : null}
 
-        {/* 1. Identity & status */}
+        {/* 1. Identity */}
         <View
           testID="brief-identity"
           class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
         >
           <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-              当前状态
-            </Text>
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-(length:--text-heading) font-semibold text-ink">
+                {nodeRoleText(node)}
+              </Text>
+              <Text class="text-(length:--text-label) text-ink-faint">
+                {node.title}
+              </Text>
+            </View>
             <View
               class={`rounded-(--radius-full) border px-2 py-0.5 ${STATUS_PILL_WRAP[node.status]}`}
             >
               <Text
                 class={`text-(length:--text-label) font-semibold ${STATUS_PILL_TEXT[node.status]}`}
               >
-                {isTakingOverNode(node)
-                  ? "⏸ 你正在亲自处理"
-                  : `${STATUS_SYMBOL[node.status]} ${bossStatusLabel(node.status, detailMode())}`}
+                {isTakingOverNode(node) ? (
+                  <>
+                    <DecorativeGlyph glyph="⏸" />
+                    {" 你正在亲自处理"}
+                  </>
+                ) : (
+                  <>
+                    <DecorativeGlyph glyph={STATUS_SYMBOL[node.status]} />
+                    {` ${bossStatusLabel(node.status, detailMode())}`}
+                  </>
+                )}
               </Text>
             </View>
           </View>
-          <View class="gap-1.5">
+          <View class="gap-1 px-0.5">
+            <KvRow label="@别名" value={actorAlias === "" ? "—" : `@${actorAlias}`} />
             <KvRow label="分工" value={`${nodeRoleText(node)}（${node.title}）`} />
-            {detailMode() ? (
-              <>
-                <KvRow label="驱动引擎" value={`${node.harness} · ${node.model}`} />
-                <KvRow label="分支 / worktree" value={node.worktree} />
-              </>
-            ) : null}
             <KvRow label="已耗时" value={nodeElapsed(node)} />
           </View>
         </View>
 
-        <View
-          testID="actor-identity-section"
-          class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
-        >
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-              身份与职责
-            </Text>
-            <Text class="text-(length:--text-label) text-ink-faint">
-              {props.actor?.machineId ?? node.factoryId}
-            </Text>
-          </View>
-          <View testID="identity-factory-section" class="gap-1.5">
-            <Text class="text-(length:--text-label) text-ink-faint">归属项目（共享项目记忆与团队分工）</Text>
-            <View class="flex-row flex-wrap gap-1.5">
-              {drawerFactoryChoices(props.factories, props.actor?.factoryId ?? null).map((choice) => {
-                const selected = identityFactoryDraft() === choice.id;
-                const testId = choice.id === null ? "identity-factory-none" : `identity-factory-${safeDomId(choice.id)}`;
-                return (
-                  <Button
-                    testID={testId}
-                    accessibilityState={{ selected }}
-                    onPress={() => identityFactoryDraft.set(choice.id)}
-                    class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${focusRing} ${
-                      selected ? "border-accent bg-bubble" : "border-edge bg-surface"
-                    }`}
-                  >
-                    <Text class={`text-(length:--text-label) ${selected ? "font-semibold text-accent" : "text-ink-dim"}`}>
-                      {choice.label}
-                    </Text>
-                  </Button>
-                );
-              })}
-            </View>
-          </View>
-          <View class="gap-1">
-            <Text class="text-(length:--text-label) text-ink-faint">@别名</Text>
-            <Input
-              testID="identity-alias-input"
-              accessibilityLabel="别名"
-              placeholder="例如：factory-lead"
-              value={identityAliasDraft()}
-              onChange={(event) => identityAliasDraft.set(event.value)}
-              class="min-h-8 w-full rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 text-(length:--text-label) text-ink"
-            />
-          </View>
-          <View class="gap-1">
-            <Text class="text-(length:--text-label) text-ink-faint">一句话职责</Text>
-            <Input
-              testID="identity-duty-input"
-              accessibilityLabel="一句话职责"
-              placeholder="例如：统筹 inbox 与跨项目协作"
-              value={identityDutyDraft()}
-              onChange={(event) => identityDutyDraft.set(event.value)}
-              onSubmit={() => void saveIdentity(node)}
-              class="min-h-8 w-full rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 text-(length:--text-label) text-ink"
-            />
-          </View>
-          {identityError() !== null ? (
-            <Text testID="identity-alias-error" class="text-(length:--text-label) text-danger">
-              {identityError()}
-            </Text>
-          ) : null}
-          <View class="flex-row flex-wrap items-center gap-2">
-            <Button
-              testID="identity-save"
-              disabled={identitySaving()}
-              onPress={() => void saveIdentity(node)}
-              class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 disabled:opacity-40 ${focusRing}`}
-            >
-              <Text class="text-(length:--text-label) font-semibold text-ink">
-                {identitySaving() ? "保存中..." : "保存身份"}
-              </Text>
-            </Button>
-            {props.onOpenActorSubCanvas !== undefined && drawerActorId !== null ? (
-              <Button
-                testID="brief-open-subcanvas"
-                onPress={() => props.onOpenActorSubCanvas?.(drawerActorId)}
-                class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge px-2.5 py-1 ${focusRing}`}
-              >
-                <Text class="text-(length:--text-label) text-accent">进入专属子画布 ↗</Text>
-              </Button>
-            ) : null}
-          </View>
-          {identityNotice() !== null ? (
-            <Text testID="identity-save-notice" class="text-(length:--text-label) text-ink-dim">
-              {identityNotice()}
-            </Text>
-          ) : null}
-        </View>
+        {isExternalActor() ? terminalTailSection(node) : null}
 
-        <View
-          testID="project-mind-mcp-section"
-          class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
-        >
-          <Text class="text-(length:--text-label) font-semibold text-ink-dim">共享项目记忆与 MCP</Text>
-          <Text testID="project-shared-memory" class="text-(length:--text-label) text-ink">
-            {props.mind !== null
-              ? `共享项目记忆：已加载 ${props.mind.cognitionCount} 条偏好与判断`
-              : "共享项目记忆：未提供"}
-          </Text>
-          <Text testID="project-mcp-status" class="text-(length:--text-label) text-ink">
-            {factoryMcpStatusText(props.sceneMemory)}
-          </Text>
-          {props.sceneMemory?.mcpCommandHint !== undefined && props.sceneMemory.mcpCommandHint.trim() !== "" ? (
-            <Text testID="project-mcp-hint" class="text-(length:--text-label) font-mono text-ink-faint">
-              {props.sceneMemory.mcpCommandHint}
-            </Text>
-          ) : null}
-          {formatHarnessSummaryText(props.harnessSummary) !== null ? (
-            <Text testID="project-harness-summary" class="text-(length:--text-label) text-ink">
-              {formatHarnessSummaryText(props.harnessSummary)!}
-            </Text>
-          ) : null}
-        </View>
-
-        <View
-          testID="hc-label-sync-section"
-          class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
-        >
-          <View class="flex-row flex-wrap items-center justify-between gap-2">
-            <View class="flex-row items-center gap-1">
-              <Text class="text-(length:--text-label) text-ink-dim">默认同步至 hc label：</Text>
-              <Text testID="hc-label-sync-status" class="text-(length:--text-label) font-semibold text-accent">
-                {hcLabelEnabled() ? "开启" : "关闭"}
-              </Text>
-            </View>
-            <View class="flex-row items-center gap-2">
-              <Button
-                testID="hc-label-sync-toggle"
-                onPress={() => void toggleHcLabelSync()}
-                class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge px-2 py-0.5 ${focusRing}`}
-              >
-                <Text class="text-(length:--text-label) text-ink-dim">
-                  {hcLabelEnabled() ? "关闭" : "开启"}
-                </Text>
-              </Button>
-              {props.onOpenSettings !== undefined ? (
-                <Button
-                  testID="hc-label-open-settings"
-                  onPress={() => props.onOpenSettings?.()}
-                  class={`min-h-7 items-center justify-center rounded-(--radius-sm) px-1.5 py-0.5 ${focusRing}`}
-                >
-                  <Text class="text-(length:--text-label) text-accent">去设置</Text>
-                </Button>
-              ) : null}
-            </View>
-          </View>
-          <Text class="text-(length:--text-label) text-ink-faint">
-            {props.actor?.hcLabelSynced !== undefined
-              ? props.actor.hcLabelSynced
-                ? "该节点已写入 mstar.alias / mstar.duty"
-                : "该节点尚未写入 mstar.alias / mstar.duty"
-              : hcLabelEnabled()
-                ? "已开启 · 自动写入 mstar.alias / mstar.duty"
-                : "已暂停 · 仅更新本地 mstar-store"}
-          </Text>
-          <View class="rounded-(--radius-sm) border border-edge bg-code-bg px-2.5 py-1.5">
-            <Text class="text-(length:--text-label) text-ink-dim">
-              {`mstar.alias="${bareAlias(identityAliasDraft())}" · mstar.duty="${identityDutyDraft()}"`}
-            </Text>
-          </View>
-        </View>
-
-        {/* 2. Core conclusion / current blocker */}
+        {/* 2. One-line conclusion */}
         <View
           testID="brief-conclusion"
           class={`gap-1.5 rounded-(--radius-md) border bg-surface p-3 ${
@@ -1428,16 +1464,30 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               isBlocked() ? "text-danger" : "text-ink-dim"
             }`}
           >
-            {isBlocked() ? "当前阻塞" : "核心结论"}
+            {isBlocked() ? "当前阻塞" : "一句话结论"}
           </Text>
-          {currentStep() !== null ? (
-            <View testID="brief-current-step" class="pt-1">
-              <KvRow label="当前进展" value={currentStep()!} />
-            </View>
-          ) : null}
-          <Text class="text-(length:--text-copy) leading-[22px] text-ink">
+          <Text class="text-(length:--text-copy) text-ink">
             {stripMstarIntentBlock(node.brief)}
           </Text>
+        </View>
+
+        {/* 3. Next action */}
+        <View
+          testID="brief-next-action"
+          class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
+        >
+          <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+            下一步动作
+          </Text>
+          {currentStep() !== null ? (
+            <View testID="brief-current-step" class="rounded-(--radius-sm) bg-surface-raised px-2.5 py-1.5">
+              <KvRow label="当前进展" value={currentStep()!} />
+            </View>
+          ) : (
+            <Text class="text-(length:--text-copy) text-ink">
+              {nextActionText(node)}
+            </Text>
+          )}
           {node.status === "running" && !isTakingOverNode(node) ? (
             <View
               testID="steer-section"
@@ -1477,36 +1527,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           ) : null}
         </View>
 
-        <View
-          testID="external-terminal-tail-section"
-          class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
-        >
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-(length:--text-label) font-semibold text-ink-dim">终端尾行</Text>
-            {props.onRefreshExternalTerminalTail !== undefined ? (
-              <Button
-                testID="external-terminal-tail-refresh"
-                onPress={() => props.onRefreshExternalTerminalTail?.()}
-                class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge px-2.5 py-0.5 ${focusRing}`}
-              >
-                <Text class="text-(length:--text-label) text-accent">刷新</Text>
-              </Button>
-            ) : null}
-          </View>
-          <View class="rounded-(--radius-sm) border border-edge bg-code-bg px-2.5 py-1.5">
-            <Text
-              testID="external-terminal-tail-text"
-              class="text-(length:--text-label) font-mono text-ink-dim"
-            >
-              {terminalTailDisplayText(
-                props.externalTerminalTail,
-                props.externalTerminalTail == null ? node.snippet : undefined,
-              )}
-            </Text>
-          </View>
-        </View>
-
-        {/* 3. Inline L2 decision card */}
+        {/* 4. Inline L2 decision card */}
         {props.l2Card !== null ? (
           <View testID="brief-inline-l2">
             <L2DecisionCard
@@ -1520,7 +1541,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           </View>
         ) : null}
 
-        {/* 4. 3 clear exit buttons */}
+        {/* 5. Exit actions */}
         <View
           testID="brief-exits"
           class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
@@ -1599,61 +1620,82 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           </View>
         </View>
 
-        {/* 5. Default-collapsed technical details */}
+        {/* 6. Expand technical details (L2) */}
         <View class="rounded-(--radius-md) border border-edge bg-surface">
           <Button
             testID="brief-tech-toggle"
             accessibilityState={{ expanded: isTechExpanded(node.id) }}
             onPress={() => toggleTech(node.id)}
-            class={`min-h-9 w-full flex-row items-center justify-between gap-2 rounded-(--radius-md) px-3 py-2 text-left ${focusRing}`}
+            class={`min-h-9 w-full flex-row items-center justify-between gap-2 rounded-(--radius-md) px-3 py-2 text-left hover:bg-surface-hover ${focusRing}`}
           >
             <Text class="min-w-0 flex-1 text-(length:--text-label) font-semibold text-ink-dim">
-              {detailMode()
-                ? "展开技术细节（变更文件 / 终端尾行 / hc 地址）"
-                : "展开技术细节"}
+              展开详情
             </Text>
-            <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
-              {isTechExpanded(node.id) ? "▲" : "▼"}
-            </Text>
+            <DecorativeGlyph
+              glyph={isTechExpanded(node.id) ? "▲" : "▼"}
+              class="shrink-0 text-(length:--text-label) text-ink-faint"
+            />
           </Button>
 
           {isTechExpanded(node.id) ? (
             <View
               testID="brief-tech-body"
-              class="gap-2 border-t border-edge px-3 py-2.5"
+              class="gap-3 border-t border-edge bg-surface-raised p-3"
             >
-              <View class="gap-1.5">
+              {actorIdentitySection(node)}
+              {hcLabelSyncSection()}
+
+              <View class="gap-1.5 rounded-(--radius-sm) bg-surface px-2.5 py-1.5">
+                <KvRow
+                  label="mstar.alias"
+                  value={bareAlias(identityAliasDraft()) !== "" ? `@${bareAlias(identityAliasDraft())}` : "—"}
+                />
+                <KvRow label="驱动引擎" value={`${node.harness} · ${node.model}`} />
+                <KvRow label="执行设备" value={props.actor?.machineId ?? "—"} />
                 <KvRow label="hc 地址" value={node.addr} />
+                <KvRow label="分支 / worktree" value={node.worktree} />
                 <KvRow label="变更文件" value={filesText()} />
               </View>
 
-              <View class="gap-1">
-                <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-                  终端尾行（有界）
+              <View testID="project-mind-mcp-section" class="gap-1.5">
+                <Text class="text-(length:--text-label) font-semibold text-ink-dim">共享项目记忆与 MCP</Text>
+                <Text testID="project-shared-memory" class="text-(length:--text-label) text-ink">
+                  {props.mind !== null
+                    ? `共享项目记忆：已加载 ${props.mind.cognitionCount} 条偏好与判断`
+                    : "共享项目记忆：未提供"}
                 </Text>
-                <View class="rounded-(--radius-sm) border border-edge bg-surface-raised p-2">
-                  <Text class="text-(length:--text-label) text-ink-dim">
-                    {snippetText()}
+                <Text testID="project-mcp-status" class="text-(length:--text-label) text-ink">
+                  {factoryMcpStatusText(props.sceneMemory)}
+                </Text>
+                {props.sceneMemory?.mcpCommandHint !== undefined && props.sceneMemory.mcpCommandHint.trim() !== "" ? (
+                  <Text testID="project-mcp-hint" class="text-(length:--text-label) font-mono text-ink-faint">
+                    {props.sceneMemory.mcpCommandHint}
                   </Text>
-                </View>
+                ) : null}
+                {formatHarnessSummaryText(props.harnessSummary) !== null ? (
+                  <Text testID="project-harness-summary" class="text-(length:--text-label) text-ink">
+                    {formatHarnessSummaryText(props.harnessSummary)!}
+                  </Text>
+                ) : null}
               </View>
 
               <View class="gap-1">
                 <Text class="text-(length:--text-label) font-semibold text-ink-faint">
                   git status / diff 摘要
                 </Text>
-                <View class="rounded-(--radius-sm) border border-edge bg-surface-raised p-2">
+                <View class="rounded-(--radius-sm) bg-code-bg p-2">
                   <Text class="text-(length:--text-label) text-ink-dim">
                     {diffText()}
                   </Text>
                 </View>
               </View>
+
+              {renderToolCalls()}
+              {renderUsageView(node)}
+              {!isExternalActor() ? terminalTailSection(node) : null}
             </View>
           ) : null}
         </View>
-
-        {detailMode() ? renderToolCalls() : null}
-        {detailMode() ? renderUsageView(node) : null}
       </View>
     );
   };
@@ -1692,8 +1734,18 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               {mind.liveConnected
                 ? mind.rev === 0 && mind.cognitionCount === 0 && mind.candidates.length === 0
                   ? "已检测到句柄 · 快照同步待接入"
-                  : "● 已连接实时句柄"
-                : "○ 待连接"}
+                  : (
+                      <>
+                        <DecorativeGlyph glyph="●" />
+                        {" 已连接实时句柄"}
+                      </>
+                    )
+                : (
+                    <>
+                      <DecorativeGlyph glyph="○" />
+                      {" 待连接"}
+                    </>
+                  )}
             </Text>
           </View>
         </View>
@@ -1713,7 +1765,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         </Text>
         <View class="gap-1.5">
           {PERMISSION_ROWS.map((row) => (
-            <View class="flex-row items-center justify-between rounded-(--radius-sm) border border-edge bg-surface-raised px-2.5 py-1.5">
+            <View class="flex-row items-center justify-between rounded-(--radius-sm) bg-surface-raised px-2.5 py-1.5">
               <Text class="text-(length:--text-label) font-semibold text-ink">
                 {row.name}
               </Text>
@@ -1722,6 +1774,12 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                   row.isHubOnly ? "text-accent" : "text-positive"
                 }`}
               >
+                {row.glyph !== undefined ? (
+                  <>
+                    <DecorativeGlyph glyph={row.glyph} />
+                    {" "}
+                  </>
+                ) : null}
                 {row.grant}
               </Text>
             </View>
@@ -1744,7 +1802,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         ) : (
           <View class="gap-1.5">
             {mind.cognitionNotes.map((note) => (
-              <View class="rounded-(--radius-sm) border border-edge bg-surface-raised px-2.5 py-2">
+              <View class="rounded-(--radius-sm) bg-surface-raised px-2.5 py-2">
                 <Text class="text-(length:--text-label) text-ink">{note}</Text>
               </View>
             ))}
@@ -1763,7 +1821,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             : `新经验等你点头（${pendingCount()} 条待确认）`}
         </Text>
         {mind.candidates.length === 0 ? (
-          <View class="rounded-(--radius-sm) border border-positive bg-surface-raised px-2.5 py-2">
+          <View class="rounded-(--radius-sm) bg-surface-raised px-2.5 py-2">
             <Text class="text-(length:--text-label) text-positive">
               {detailMode() ? "当前无待归并 capture 候选。" : "当前没有等你点头的新经验。"}
             </Text>
@@ -1775,7 +1833,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               return (
                 <View
                   testID={`cand-row-${cand.id}`}
-                  class="gap-1.5 rounded-(--radius-sm) border border-edge bg-surface-raised p-2.5"
+                  class="gap-1.5 rounded-(--radius-sm) bg-surface-raised p-2.5"
                 >
                   <View class="flex-row items-center justify-between gap-2">
                     <Text class="min-w-0 flex-1 text-(length:--text-label) font-semibold text-ink-dim">
@@ -1879,7 +1937,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             {props.adoptPreview.records.map((record) => (
               <View
                 testID={`mind-adopt-row-${record.id}`}
-                class="gap-1.5 rounded-(--radius-sm) border border-edge bg-surface-raised p-2.5"
+                class="gap-1.5 rounded-(--radius-sm) bg-surface-raised p-2.5"
               >
                 <Text class="text-(length:--text-label) text-ink">{record.text}</Text>
                 <Button
@@ -1958,7 +2016,9 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                 >
                   <View class="flex-row flex-wrap items-center justify-between gap-1.5">
                     <Text class="min-w-0 flex-1 text-(length:--text-label) font-semibold text-ink">
-                      {`@${bareAlias(record.fromAlias) || record.fromActorId} → @${bareAlias(record.toAlias) || record.toActorId}`}
+                      {`@${bareAlias(record.fromAlias) || record.fromActorId} `}
+                      <DecorativeGlyph glyph="→" />
+                      {` @${bareAlias(record.toAlias) || record.toActorId}`}
                     </Text>
                     <View class="shrink-0 rounded-(--radius-full) border border-edge bg-surface-raised px-2 py-0.5">
                       <Text
@@ -2001,7 +2061,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                   {expanded ? (
                     <View
                       testID={`exchange-body-${domId}`}
-                      class="rounded-(--radius-sm) border border-edge bg-code-bg px-2.5 py-2"
+                      class="rounded-(--radius-sm) bg-code-bg px-2.5 py-2"
                     >
                       <Text class="text-(length:--text-label) leading-[20px] text-ink-dim">
                         {exchangeEnvelopeBody(record)}
@@ -2044,7 +2104,8 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             class={`min-h-9 flex-1 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1.5 ${focusRing}`}
           >
             <Text class="text-(length:--text-label) font-semibold text-ink">
-              {`进入 @${target?.alias ?? ""} ↗`}
+              {`进入 @${target?.alias ?? ""} `}
+              <DecorativeGlyph glyph="↗" />
             </Text>
           </Button>
         ) : (
@@ -2100,9 +2161,10 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                 onPress={props.onClose}
                 class={`min-h-8 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface-raised px-2.5 py-1 ${focusRing}`}
               >
-                <Text class="text-(length:--text-label) text-ink-dim">
-                  关闭 ✕
-                </Text>
+                <DecorativeGlyph
+                  glyph="✕"
+                  class="text-(length:--text-label) text-ink-dim"
+                />
               </Button>
             </View>
 
@@ -2223,11 +2285,11 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             </Scroll>
           ) : null}
 
-          {/* Drawer footer */}
+          {/* Drawer footer: single shared exit action plus tab-specific actions */}
           {isMemoryMode() ? null : (
-          <View class="flex-row items-center gap-2 border-t border-edge bg-surface px-4 py-2.5">
+          <View class="gap-2 border-t border-edge bg-surface px-4 py-2.5">
             {showMind() && props.mind !== null ? (
-              <>
+              <View class="flex-row items-center gap-2">
                 <Button
                   testID="mind-absorb-all"
                   disabled={pendingCount() === 0}
@@ -2240,42 +2302,32 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                       : `全部记住（${pendingCount()}）`}
                   </Text>
                 </Button>
-                <Button
-                  testID="mind-footer-close"
-                  onPress={props.onClose}
-                  class={`min-h-9 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1.5 ${focusRing}`}
-                >
-                  <Text class="text-(length:--text-label) text-ink-dim">
-                    收起
-                  </Text>
-                </Button>
-              </>
+              </View>
             ) : showCollab() ? (
-              renderCollabFooter()
-            ) : (
-            <>
-            <Button
-              testID="inspector-footer-close"
-              onPress={props.onClose}
-              class={`min-h-9 flex-1 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1.5 ${focusRing}`}
-            >
-              <Text class="text-(length:--text-label) text-ink-dim">
-                收起简报
-              </Text>
-            </Button>
-            {props.onMentionActor !== undefined && mentionAlias() !== "" ? (
+              <View class="flex-row items-center gap-2">{renderCollabFooter()}</View>
+            ) : null}
+            <View class="flex-row items-center gap-2">
               <Button
-                testID="brief-footer-mention"
-                onPress={() => props.onMentionActor?.(mentionAlias())}
+                testID="inspector-footer-close"
+                onPress={props.onClose}
+                class={`min-h-9 flex-1 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1.5 hover:bg-surface-hover ${focusRing}`}
+              >
+                <Text class="text-(length:--text-label) text-ink-dim">
+                  退出简报 · Esc
+                </Text>
+              </Button>
+              {!showMind() && !showCollab() && props.onMentionActor !== undefined && mentionAlias() !== "" ? (
+                <Button
+                  testID="brief-footer-mention"
+                  onPress={() => props.onMentionActor?.(mentionAlias())}
                 class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1.5 ${focusRing}`}
               >
                 <Text class="text-(length:--text-label) font-semibold text-primary-ink">
                   {`@${mentionAlias()} 发消息`}
-                </Text>
-              </Button>
-            ) : null}
-            </>
-            )}
+                  </Text>
+                </Button>
+              ) : null}
+            </View>
           </View>
           )}
         </View>

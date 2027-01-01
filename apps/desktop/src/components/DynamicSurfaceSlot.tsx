@@ -37,11 +37,12 @@ const NOOP_ACTION: OpenUIActionHandler = () => {};
  * - Renders custom output when `render` and `context` are supplied.
  * - Renders strictly nothing when `surfaces` is empty/absent and no custom `render` is given.
  * - Renders sanitized OpenUI surfaces through `OpenUISurfaceRenderer` when `surfaces` is non-empty.
+ * - Never clamps height: the hosting shell decides available space and the board scrolls.
  */
 export function DynamicSurfaceSlot(props: DynamicSurfaceSlotViewProps) {
   const hasCustomRender = () => Boolean(props.render && props.context);
   const hasSurfaces = () => Boolean(props.surfaces && props.surfaces.length > 0);
-  const slotClass = () => props.className ?? "mt-4 flex-col gap-3";
+  const slotClass = () => props.className ?? "mt-4 min-h-0 flex-col gap-3";
 
   return hasCustomRender() ? (
     <View testID="dynamic-surface-slot" class={props.className}>
