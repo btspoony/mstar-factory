@@ -58,6 +58,8 @@ test("page mode drops dialog chrome, leads with + 新建项目, uses unified cop
   expect(alphaPage).toContain("已关联");
   expect(alphaPage).not.toContain("111122223333");
   expect(alphaPage).not.toContain("main");
+  expect(alphaPage).not.toContain("factory-1");
+  expect(alphaPage).toContain("所属项目：一号工厂");
   expect(app.shows("id:repo-gitignore-ok")).toBe(false);
 
   await fillAndAttach(app, "/tmp/beta");
@@ -69,6 +71,7 @@ test("page mode drops dialog chrome, leads with + 新建项目, uses unified cop
     { timeout: 10000 },
   );
   const alphaDetail = app.texts("id:repo-row-repo_alpha").join("\n");
+  expect(alphaDetail).toContain("所属项目：一号工厂 (factory-1)");
   expect(alphaDetail).toContain("111122223333");
   expect(alphaDetail).toContain("main");
   expect(alphaDetail).toContain("已忽略 .mstar/");
@@ -130,8 +133,8 @@ test("defaults binding to the selected project, supports choosing another or non
   expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
 
   const cases = [
-    [null, "/tmp/alpha", "repo_alpha", "repo_alpha:factory-1", "所属项目：一号工厂 (factory-1)"],
-    ["id:repo-bind-factory-factory-2", "/tmp/beta", "repo_beta", "repo_beta:factory-2", "所属项目：二号工厂 (factory-2)"],
+    [null, "/tmp/alpha", "repo_alpha", "repo_alpha:factory-1", "所属项目：一号工厂"],
+    ["id:repo-bind-factory-factory-2", "/tmp/beta", "repo_beta", "repo_beta:factory-2", "所属项目：二号工厂"],
     ["id:repo-bind-factory-none", "/tmp/locked", "repo_locked", "repo_locked:none", "未关联项目"],
   ] as const;
   for (const [bind, path, handle, logText, bindingText] of cases) {
@@ -142,7 +145,16 @@ test("defaults binding to the selected project, supports choosing another or non
     await fillAndAttach(app, path);
     await app.waitUntil(() => app.texts("id:repo-attach-log").join("").includes(logText), { timeout: 10000 });
     await app.waitUntil(() => app.texts(`id:repo-binding-${handle}`).join("").includes(bindingText), { timeout: 10000 });
+    expect(app.texts(`id:repo-binding-${handle}`).join("").trim()).toBe(bindingText);
   }
+
+  await app.press("id:repo-mode-detail");
+  await app.waitUntil(
+    () => app.texts("id:repo-binding-repo_alpha").join("").includes("所属项目：一号工厂 (factory-1)"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:repo-binding-repo_beta").join("").trim()).toBe("所属项目：二号工厂 (factory-2)");
+  expect(app.texts("id:repo-binding-repo_locked").join("").trim()).toBe("未关联项目");
 });
 
 test("groups mounted directories under each project with orchestrator counts and keeps unbound rows visible", async () => {

@@ -1,7 +1,9 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 
 const ENTRY = "./WorkTemplatesView.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 920, height: 760 } as const;
+
+const ENGINE_SLUGS = ["omp-oh-my-pi", "codex", "claude-code", "dsh", "opencode", "pi"] as const;
 
 const CANONICAL_LEAF_ROLES = [
   "architect",
@@ -43,6 +45,30 @@ async function ready() {
     timeout: 15000,
   });
   return app;
+}
+
+/** Chips fill balanced grid rows: no lone orphan chip, equal widths per row, single-line height. */
+function expectBalancedChipRows(
+  app: App,
+  ids: readonly string[],
+  expected: { readonly rows: number; readonly maxPerRow: number; readonly maxHeight: number },
+) {
+  const rows: { readonly y: number; readonly widths: number[] }[] = [];
+  for (const id of ids) {
+    const box = app.layout(id);
+    expect(box).not.toBeNull();
+    const chip = box!;
+    expect(chip.height).toBeLessThanOrEqual(expected.maxHeight);
+    const row = rows.find((item) => Math.abs(item.y - chip.y) < 2);
+    if (row === undefined) rows.push({ y: chip.y, widths: [chip.width] });
+    else row.widths.push(chip.width);
+  }
+  expect(rows.length).toBe(expected.rows);
+  for (const row of rows) {
+    expect(row.widths.length).toBeGreaterThanOrEqual(2);
+    expect(row.widths.length).toBeLessThanOrEqual(expected.maxPerRow);
+    for (const width of row.widths) expect(Math.abs(width - row.widths[0]!)).toBeLessThan(1.5);
+  }
 }
 
 test("renders 4 operable role cards, catalog engines, policy banner, routing card, and clean copy", async () => {
@@ -124,6 +150,14 @@ test("12 canonical leaf roles use a compact 3-column grid with Chinese names, L2
   expect(firstRow[0]!.x).toBeLessThan(firstRow[1]!.x);
   expect(firstRow[1]!.x).toBeLessThan(firstRow[2]!.x);
   expect(nextRow!.y).toBeGreaterThan(firstRow[0]!.y);
+  expectBalancedChipRows(
+    app,
+    [
+      "id:leaf-role-architect-follow",
+      ...ENGINE_SLUGS.map((slug) => `id:leaf-role-architect-engine-${slug}`),
+    ],
+    { rows: 3, maxPerRow: 3, maxHeight: 28 },
+  );
 
   await app.press("id:toggle-detail-mode");
   await app.waitUntil(() => app.texts().includes("Foreman (orche)"), { timeout: 10000 });
@@ -188,6 +222,11 @@ test("all four role cards expose catalog engine pickers in Layer 1 and save foll
     for (const slug of ["omp-oh-my-pi", "codex", "claude-code", "dsh", "opencode", "pi"]) {
       expect(app.shows(`id:role-card-${cardId}-engine-${slug}`)).toBe(true);
     }
+    expectBalancedChipRows(
+      app,
+      ENGINE_SLUGS.map((slug) => `id:role-card-${cardId}-engine-${slug}`),
+      { rows: 3, maxPerRow: 2, maxHeight: 30 },
+    );
   }
 
   await app.press("id:role-card-foreman-engine-codex");

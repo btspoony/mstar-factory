@@ -80,21 +80,41 @@ function engineSlug(engine: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
+// Explicit basis-0 keeps every chip in a row strictly equal regardless of content.
+const CHIP_GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
+const CHIP_TEXT_STYLE = { numberOfLines: 1, textOverflow: "ellipsis" } as const;
+
 function chipClass(active: boolean, compact = false): string {
-  const base = `${compact ? "min-h-6 px-2" : "min-h-7 px-2.5"} items-center justify-center rounded-(--radius-full) border py-0.5 ${FOCUS_RING}`;
+  const base = `min-w-0 ${compact ? "min-h-6 px-2" : "min-h-7 px-2.5"} items-center justify-center rounded-(--radius-full) border py-0.5 ${FOCUS_RING}`;
   if (active) return `${base} border-accent bg-bubble`;
   return compact ? `${base} border-edge bg-surface-hover` : `${base} border-edge bg-surface-raised`;
 }
 
 function chipTextClass(active: boolean): string {
   return active
-    ? "text-(length:--text-label) font-semibold text-accent"
-    : "text-(length:--text-label) text-ink-dim";
+    ? "min-w-0 text-(length:--text-label) font-semibold text-accent"
+    : "min-w-0 text-(length:--text-label) text-ink-dim";
 }
 
 function chunkRows<T>(items: readonly T[], size: number): T[][] {
   const rows: T[][] = [];
   for (let i = 0; i < items.length; i += size) rows.push(items.slice(i, i + size));
+  return rows;
+}
+
+/** Splits chips into grid rows so no row is left with a lone orphan chip. */
+function balancedRows<T>(items: readonly T[], maxCols: number): T[][] {
+  const rowCount = Math.ceil(items.length / maxCols);
+  const base = Math.floor(items.length / rowCount);
+  const extra = items.length % rowCount;
+  const rows: T[][] = [];
+  let index = 0;
+  for (let row = 0; row < rowCount; row += 1) {
+    // Extra chips go to the trailing rows so the widest leading labels keep their room.
+    const size = base + (row >= rowCount - extra ? 1 : 0);
+    rows.push(items.slice(index, index + size));
+    index += size;
+  }
   return rows;
 }
 
@@ -189,25 +209,32 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
           <View
             role="radiogroup"
             accessibilityLabel={`${detailMode() ? card.title : BOSS_ROLE_TITLES[card.id]} ${engineLabel}`}
-            class="flex-row flex-wrap gap-1.5"
+            class="gap-1.5"
           >
-            {ROLE_ENGINE_OPTIONS.map((option) => {
-              const active = card.harness === option.harness;
-              return (
-                <Button
-                  testID={`role-card-${card.id}-engine-${option.slug}`}
-                  role="radio"
-                  accessibilityState={{ checked: active }}
-                  onPress={() => {
-                    if (active) return;
-                    props.onChangeRoleCard(card.id, { harness: option.harness });
-                  }}
-                  class={chipClass(active)}
-                >
-                  <Text class={chipTextClass(active)}>{option.harness}</Text>
-                </Button>
-              );
-            })}
+            {balancedRows(ROLE_ENGINE_OPTIONS, 2).map((optionRow) => (
+              <View class="w-full flex-row gap-1.5">
+                {optionRow.map((option) => {
+                  const active = card.harness === option.harness;
+                  return (
+                    <Button
+                      testID={`role-card-${card.id}-engine-${option.slug}`}
+                      role="radio"
+                      accessibilityState={{ checked: active }}
+                      onPress={() => {
+                        if (active) return;
+                        props.onChangeRoleCard(card.id, { harness: option.harness });
+                      }}
+                      style={CHIP_GRID_CELL}
+                      class={chipClass(active)}
+                    >
+                      <Text style={CHIP_TEXT_STYLE} class={chipTextClass(active)}>
+                        {option.harness}
+                      </Text>
+                    </Button>
+                  );
+                })}
+              </View>
+            ))}
           </View>
           {card.id === "foreman" ? (
             <Text
@@ -282,40 +309,54 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
                           <View
                             role="radiogroup"
                             accessibilityLabel={`${row.zh}${detailMode() ? "驱动引擎" : "驱动方式"}`}
-                            class="flex-row flex-wrap gap-1"
+                            class="gap-1"
                           >
-                            <Button
-                              testID={`leaf-role-${row.role}-follow`}
-                              role="radio"
-                              accessibilityState={{ checked: !isOverride }}
-                              onPress={() => {
-                                if (!isOverride) return;
-                                props.onChangeLeafRole(row.role, { mode: "plugin" });
-                              }}
-                              class={chipClass(!isOverride, true)}
-                            >
-                              <Text class={chipTextClass(!isOverride)}>跟随席位</Text>
-                            </Button>
-                            {ROLE_ENGINE_OPTIONS.map((option) => {
-                              const active = isOverride && row.harness === option.harness;
-                              return (
-                                <Button
-                                  testID={`leaf-role-${row.role}-engine-${option.slug}`}
-                                  role="radio"
-                                  accessibilityState={{ checked: active }}
-                                  onPress={() => {
-                                    if (active) return;
-                                    props.onChangeLeafRole(row.role, {
-                                      mode: "override",
-                                      harness: option.harness,
-                                    });
-                                  }}
-                                  class={chipClass(active, true)}
-                                >
-                                  <Text class={chipTextClass(active)}>{option.harness}</Text>
-                                </Button>
-                              );
-                            })}
+                            {balancedRows([null, ...ROLE_ENGINE_OPTIONS], 3).map((chipRow) => (
+                              <View class="w-full flex-row gap-1">
+                                {chipRow.map((entry) => {
+                                  if (entry === null) {
+                                    return (
+                                      <Button
+                                        testID={`leaf-role-${row.role}-follow`}
+                                        role="radio"
+                                        accessibilityState={{ checked: !isOverride }}
+                                        onPress={() => {
+                                          if (!isOverride) return;
+                                          props.onChangeLeafRole(row.role, { mode: "plugin" });
+                                        }}
+                                        style={CHIP_GRID_CELL}
+                                        class={chipClass(!isOverride, true)}
+                                      >
+                                        <Text style={CHIP_TEXT_STYLE} class={chipTextClass(!isOverride)}>
+                                          跟随席位
+                                        </Text>
+                                      </Button>
+                                    );
+                                  }
+                                  const active = isOverride && row.harness === entry.harness;
+                                  return (
+                                    <Button
+                                      testID={`leaf-role-${row.role}-engine-${entry.slug}`}
+                                      role="radio"
+                                      accessibilityState={{ checked: active }}
+                                      onPress={() => {
+                                        if (active) return;
+                                        props.onChangeLeafRole(row.role, {
+                                          mode: "override",
+                                          harness: entry.harness,
+                                        });
+                                      }}
+                                      style={CHIP_GRID_CELL}
+                                      class={chipClass(active, true)}
+                                    >
+                                      <Text style={CHIP_TEXT_STYLE} class={chipTextClass(active)}>
+                                        {entry.harness}
+                                      </Text>
+                                    </Button>
+                                  );
+                                })}
+                              </View>
+                            ))}
                           </View>
                         </View>
                       );

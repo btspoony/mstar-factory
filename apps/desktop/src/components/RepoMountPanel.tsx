@@ -318,6 +318,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     if (pageMode()) {
       if (factoryIdValue === null) return "未关联项目";
       const factory = allFactories().find((item) => item.id === factoryIdValue);
+      if (!showDetail()) return `所属项目：${factory?.name ?? factoryIdValue}`;
       return factory !== undefined ? `所属项目：${factory.name} (${factoryIdValue})` : `所属项目：${factoryIdValue}`;
     }
     if (factoryIdValue === null) return "未绑定工厂";
