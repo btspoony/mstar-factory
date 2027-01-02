@@ -6180,7 +6180,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         if (activeMeta.viewRequired && !activeMeta.viewSettled) {
           const bundleIdValue = activeMeta.bundleId;
           if (bundleIdValue === undefined || !isValidExactBundle(bundleIdValue)) {
-            viewFailure = { code: "INVALID_BUNDLE", message: "bundleId 非精确标识，未回写 MStar View" };
+            viewFailure = { code: "INVALID_BUNDLE", message: "看板回写失败：bundleId 非精确标识，未回写 MStar View" };
           } else {
             let bridge: MstarViewBridge | null = null;
             if (activeMeta.repoHandle !== undefined) {
@@ -6204,7 +6204,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             if (bridge === null) {
               viewFailure = {
                 code: "MSTAR_VIEW_DECIDE_FAILED",
-                message: "该项目未绑定可用仓库，无法回写 MStar View",
+                message: "看板回写失败：该项目未绑定可用仓库，无法回写 MStar View",
               };
             } else {
               const decided = await bridge.decide(
@@ -6234,7 +6234,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
               acknowledged: true,
               deliveredToOrche: activeMeta.deliveredToOrche,
               deliveryCode: viewFailure.code,
-              message: `已落账；看板回写失败：${redact(viewFailure.message)}；未向工头发送回流消息`,
+              message: `已落账；${redact(viewFailure.message)}；未向工头发送回流消息`,
             };
           }
         }

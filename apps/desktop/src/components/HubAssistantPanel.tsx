@@ -254,7 +254,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
   const dismissedToken = signal<string | null>(null);
   const candidateRefs = new Map<string, ViewRef>();
   const l2CardRefs = new Map<string, ViewRef>();
-  let l2RevealReady = false;
+  let lastL2Reveal: { readonly seq: number; readonly id: string | null } | null = null;
   const routePulseMotion = createMotion();
 
   const composerCursor = () => Math.min(cursorPos() ?? props.draft.length, props.draft.length);
@@ -318,12 +318,10 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
   effect(() => {
     const seq = props.highlightSeq ?? 0;
     const id = props.highlightedL2Id ?? null;
-    if (!l2RevealReady) {
-      l2RevealReady = true;
-      return;
-    }
-    void seq;
+    const previous = lastL2Reveal;
+    lastL2Reveal = { seq, id };
     if (id === null) return;
+    if (previous !== null && previous.seq === seq && previous.id === id) return;
     l2CardRefs.get(id)?.reveal({ vertical: "nearest", animated: false });
   });
   effect(() => () => {

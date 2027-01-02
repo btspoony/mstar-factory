@@ -601,6 +601,28 @@ test("jump-to-L2 reveals the same off-screen card repeatedly in a long timeline"
   expect(visibleInStream()).toBe(true);
 });
 
+test("jump-to-L2 reveals an off-screen card on the first mount after the panel was closed", async () => {
+  const app = await ready();
+  await app.press("id:probe-long-l2");
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("长对话历史消息 1") && app.layout("id:l2-card-card-long-bottom") !== null,
+    { timeout: 10000 },
+  );
+  await app.press("id:probe-close-panel");
+  await app.waitUntil(() => app.layout("id:l2-card-card-long-bottom") === null, { timeout: 3000 });
+
+  await app.press("id:probe-jump-l2");
+  await app.waitUntil(() => app.layout("id:l2-card-card-long-bottom") !== null, { timeout: 10000 });
+  const visibleInStream = () => {
+    const stream = app.layout("id:hub-assistant-stream");
+    const card = app.layout("id:l2-card-card-long-bottom");
+    if (stream === null || card === null) return false;
+    return card.y >= stream.y - 1 && card.y + card.height <= stream.y + stream.height + 1;
+  };
+  await app.waitUntil(visibleInStream, { timeout: 3000 });
+  expect(visibleInStream()).toBe(true);
+});
+
 test("L2 card feedback model keeps failed cards un-resolved with selected option and retry, and never fakes success", () => {
   const sceneDecision = {
     id: "d-retry", factoryId: "f1", actorId: "a-1", targetAlias: "ops-lead", source: "outbox" as const,

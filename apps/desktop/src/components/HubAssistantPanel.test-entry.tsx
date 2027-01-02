@@ -174,6 +174,7 @@ const l2Cards = signal<readonly (L2DecisionCardItem & { readonly at?: string })[
 const userMessages = signal<readonly HubAssistantUserItem[]>(INITIAL_USER_MESSAGES);
 const highlightedL2Id = signal<string | null>("card-ci");
 const highlightSeq = signal(0);
+const panelMounted = signal(true);
 const draft = signal("");
 const contextOpen = signal(false);
 const lastJump = signal("none");
@@ -359,9 +360,13 @@ mount(() => (
           onPress={() => {
             highlightedL2Id.set("card-long-bottom");
             highlightSeq.set(highlightSeq() + 1);
+            panelMounted.set(true);
           }}
         >
           <Text class="text-(length:--text-label) text-ink">jump-l2</Text>
+        </Button>
+        <Button testID="probe-close-panel" onPress={() => panelMounted.set(false)}>
+          <Text class="text-(length:--text-label) text-ink">close-panel</Text>
         </Button>
         <Button testID="probe-settings-toggle" onPress={() => settingsOpen.set(!settingsOpen())}>
           <Text class="text-(length:--text-label) text-ink">set</Text>
@@ -406,7 +411,7 @@ mount(() => (
             hcLabelSyncCalls.set(String(enabled));
           }}
         />
-      ) : (
+      ) : panelMounted() ? (
       <HubAssistantPanel
         assistantName={assistantName()}
         connectionState={connectionState()}
@@ -478,7 +483,7 @@ mount(() => (
         }}
         onQuickChip={(chip) => draft.set(chip)}
       />
-      )}
+      ) : null}
 
       <ContextHandoffModal
         open={contextOpen()}

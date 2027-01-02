@@ -9095,6 +9095,7 @@ test("acknowledgeDecision reconciles outbox and alarm ledgers, writes mstar view
     const wildcard = await hub.acknowledgeDecision?.({ decisionId: "card-wildcard", optionId: "x", source: "outbox" });
     expect(wildcard).toMatchObject({ ok: false, acknowledged: true, deliveredToOrche: false, deliveryCode: "INVALID_BUNDLE" });
     expect(wildcard?.message).toContain("看板回写失败");
+    expect(wildcard?.message).not.toContain("看板回写失败：看板回写失败");
     expect(wildcard?.message).not.toContain("INVALID_BUNDLE");
     expect(wildcard?.message).not.toContain("（");
     expect(decideCalls).toHaveLength(2);
@@ -10575,6 +10576,7 @@ test("I-000427: outbox card calls bridge.decide before sendToAlias, preserves ex
       deliveryCode: "TIMEOUT",
     });
     expect(a1?.message).toContain("看板回写失败");
+    expect(a1?.message).not.toContain("看板回写失败：看板回写失败");
     expect(a1?.message).not.toContain("TIMEOUT");
     expect(a1?.message).not.toContain("（");
     expect(viewCalls).toBe(1);
