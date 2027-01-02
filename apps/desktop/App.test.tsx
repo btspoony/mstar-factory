@@ -1,8 +1,11 @@
+import type { Bounds } from "nsh";
 import { expect, open, test } from "nsh/test";
+import type { WindowState } from "nsh/test";
 import { createBus } from "../../packages/hub/src/bus.ts";
 import type { Factory } from "../../packages/node/src/domain/factory.ts";
 import type { PetActivity } from "./src/components/PetDock";
 import { watchPetActivity } from "./src/console-state";
+import { CONSOLE_CONTENT, MIN_CONTENT, ONBOARDING_CONTENT, fitRequest } from "./src/onboarding-window";
 
 // A desktop app headless, so the same lifecycle assertions hold on `nsh test`
 // and on `nsh test App.test.tsx --target macos`. The stand-ins and steps that
@@ -48,6 +51,37 @@ function expectCleanCopy(texts: readonly string[]) {
 
 const started = (app: { texts(): string[] }) =>
   app.texts().some((text) => (SETUP_TITLES as readonly string[]).includes(text));
+
+const chromeOf = (state: WindowState) => ({
+  width: Math.max(0, state.bounds.size.width - state.contentBounds.size.width),
+  height: Math.max(0, state.bounds.size.height - state.contentBounds.size.height),
+});
+
+function isExpectedConsoleSize(state: WindowState, area?: Bounds | null): boolean {
+  const content = state.contentBounds.size;
+  if (area) {
+    if (content.width === ONBOARDING_CONTENT.width && content.height === ONBOARDING_CONTENT.height) return false;
+    const chrome = chromeOf(state);
+    const expectedWidth = Math.min(CONSOLE_CONTENT.width, Math.max(MIN_CONTENT.width, Math.floor(area.size.width - chrome.width)));
+    const expectedHeight = Math.min(CONSOLE_CONTENT.height, Math.max(MIN_CONTENT.height, Math.floor(area.size.height - chrome.height)));
+    return content.width === expectedWidth && content.height === expectedHeight;
+  }
+  if (content.width === CONSOLE_CONTENT.width && content.height === CONSOLE_CONTENT.height) return true;
+  if (content.width < MIN_CONTENT.width || content.width > CONSOLE_CONTENT.width) return false;
+  if (content.height < MIN_CONTENT.height || content.height > CONSOLE_CONTENT.height) return false;
+  // Exclude the unexpanded onboarding size; a tiny display clamping to 800x560 is indistinguishable (macos-15 virtual screen is wider than 800).
+  if (content.width === ONBOARDING_CONTENT.width && content.height === ONBOARDING_CONTENT.height) return false;
+  const chrome = chromeOf(state);
+  const request = fitRequest({
+    phase: "console",
+    bounds: state.bounds,
+    contentBounds: state.contentBounds,
+    area: { origin: { x: 0, y: 0 }, size: { width: content.width + chrome.width, height: content.height + chrome.height } },
+    animated: false,
+    target: null,
+  });
+  return request === null || (request.size.width === state.bounds.size.width && request.size.height === state.bounds.size.height);
+}
 
 test("the App Pet aggregate reports 运行中 for a live worker, clears after foreman.worker and ignores foreman.frame", async () => {
   const bus = createBus();
@@ -347,10 +381,16 @@ test("saved preferences open the real console window at 1360x860", async () => {
       [APP_FIXTURE_STORAGE_KEY]: JSON.stringify({ discovery: SINGLE_ENGINE_DISCOVERY }),
     },
   });
-  await app.waitUntil(() => app.window("console").state()?.contentBounds.size.width === 1360, {
-    timeout: 15000,
-  });
-  expect(app.window("console").state()?.contentBounds.size).toEqual({ width: 1360, height: 860 });
+  await app.waitUntil(() => {
+    const state = app.window("console").state();
+    return state !== null && isExpectedConsoleSize(state);
+  }, { timeout: 15000 });
+  const state = app.window("console").state()!;
+  expect(isExpectedConsoleSize(state)).toBe(true);
+  // The headless test display is a fixed 1920x1080 work area, so a regression must keep the exact console content.
+  if (state.display === "0000000000000001") {
+    expect(state.contentBounds.size).toEqual(CONSOLE_CONTENT);
+  }
   expect(app.shows("id:onboarding")).toBe(false);
 });
 
@@ -368,10 +408,16 @@ test("verified setup completion expands the real console window from 800x560 to 
   await app.press("id:engine-row-claude");
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.window("console").state()?.contentBounds.size.width === 1360, {
-    timeout: 15000,
-  });
-  expect(app.window("console").state()?.contentBounds.size).toEqual({ width: 1360, height: 860 });
+  await app.waitUntil(() => {
+    const state = app.window("console").state();
+    return state !== null && isExpectedConsoleSize(state);
+  }, { timeout: 15000 });
+  const state = app.window("console").state()!;
+  expect(isExpectedConsoleSize(state)).toBe(true);
+  // The headless test display is a fixed 1920x1080 work area, so a regression must keep the exact console content.
+  if (state.display === "0000000000000001") {
+    expect(state.contentBounds.size).toEqual(CONSOLE_CONTENT);
+  }
 });
 
 test("a single ready engine enters the Hub, and Settings shows its official name with 更换驱动引擎", async () => {
@@ -519,9 +565,69 @@ test("reading preferences opens the console window directly at its saved size wi
   expect(app.windowIds()).toEqual(["pet"]);
   expect(app.shows("id:onboarding")).toBe(false);
   await app.waitUntil(() => app.windowIds().includes("console"), { timeout: 15000 });
-  expect(app.window("console").state()?.contentBounds.size).toEqual({ width: 1360, height: 860 });
+  await app.waitUntil(() => {
+    const state = app.window("console").state();
+    return state !== null && app.shows("id:foreman-console") && isExpectedConsoleSize(state);
+  }, { timeout: 15000 });
+  const state = app.window("console").state()!;
+  expect(isExpectedConsoleSize(state)).toBe(true);
+  // The headless test display is a fixed 1920x1080 work area, so a regression must keep the exact console content.
+  if (state.display === "0000000000000001") {
+    expect(state.contentBounds.size).toEqual(CONSOLE_CONTENT);
+  }
   expect(app.shows("id:onboarding")).toBe(false);
   expect(app.shows("id:foreman-console")).toBe(true);
+});
+
+test("a small display clamps the console content to the work area without going below its minimum", () => {
+  const area = { origin: { x: 0, y: 0 }, size: { width: 1280, height: 700 } };
+  const chrome = 28;
+  const bounds = { origin: { x: 0, y: 0 }, size: { width: CONSOLE_CONTENT.width, height: CONSOLE_CONTENT.height + chrome } };
+  const contentBounds = { origin: { x: 0, y: chrome }, size: { ...CONSOLE_CONTENT } };
+  const request = fitRequest({ phase: "console", bounds, contentBounds, area, animated: false, target: null });
+  expect(request).not.toBeNull();
+  const contentSize = {
+    width: request!.size.width - (bounds.size.width - contentBounds.size.width),
+    height: request!.size.height - (bounds.size.height - contentBounds.size.height),
+  };
+  expect(contentSize).toEqual({ width: 1280, height: 700 - chrome });
+  expect(contentSize.width).toBeLessThan(CONSOLE_CONTENT.width);
+  expect(contentSize.height).toBeLessThan(CONSOLE_CONTENT.height);
+  expect(contentSize.width).toBeGreaterThanOrEqual(MIN_CONTENT.width);
+  expect(contentSize.height).toBeGreaterThanOrEqual(MIN_CONTENT.height);
+});
+
+test("isExpectedConsoleSize discriminates the clamped console frame from onboarding and oversized frames", () => {
+  const chrome = 28;
+  const stateAt = (width: number, height: number): WindowState => {
+    const bounds = { origin: { x: 0, y: 0 }, size: { width, height: height + chrome } };
+    return {
+      mode: "normal",
+      minimized: false,
+      visible: true,
+      focused: true,
+      bounds,
+      contentBounds: { origin: { x: 0, y: chrome }, size: { width, height } },
+      placement: { mode: "normal", bounds },
+      display: "0000000000000001",
+      scaleFactor: 2,
+    };
+  };
+  const smallArea = { origin: { x: 0, y: 0 }, size: { width: 1280, height: 700 } };
+  const largeArea = { origin: { x: 0, y: 0 }, size: { width: 1920, height: 1080 } };
+  const tinyArea = { origin: { x: 0, y: 0 }, size: { width: 800, height: 560 + chrome } };
+  const clampState = stateAt(1280, 672);
+  const onboardingState = stateAt(800, 560);
+  const largeState = stateAt(1360, 860);
+  expect(isExpectedConsoleSize(clampState)).toBe(true);
+  expect(isExpectedConsoleSize(clampState, smallArea)).toBe(true);
+  expect(isExpectedConsoleSize(clampState, largeArea)).toBe(false);
+  expect(isExpectedConsoleSize(onboardingState, smallArea)).toBe(false);
+  expect(isExpectedConsoleSize(onboardingState, tinyArea)).toBe(false);
+  expect(isExpectedConsoleSize(onboardingState)).toBe(false);
+  expect(isExpectedConsoleSize(largeState, smallArea)).toBe(false);
+  expect(isExpectedConsoleSize(largeState, largeArea)).toBe(true);
+  expect(isExpectedConsoleSize(largeState)).toBe(true);
 });
 
 test("petVisible controls the production Pet window open state from the console entry", async () => {
