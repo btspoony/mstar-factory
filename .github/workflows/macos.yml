@@ -78,6 +78,8 @@ jobs:
           version: v0.12.0
           build-kind: release
       - run: pnpm install --frozen-lockfile
+      - name: Package the local macOS app
+        run: cd apps/desktop && nsh package --target macos --sign -
       - name: Signed updater end-to-end
         run: pnpm e2e
       - name: Build and bundle the Factory Mind companion binary
