@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,10 +25,23 @@ const APP = join(OUT, "Morning Star Factory.app");
 const RESOURCES = join(APP, "Contents/Resources/nsh");
 /** The updater's platform key for this host: `nsh` maps `arm64` to `aarch64`, `x64` to `x86_64`. */
 const ARCH = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string | undefined>)[process.arch] ?? process.arch;
-/** The first run builds the release host around this app (minutes); a later one reuses it. */
-const PACKAGE_TIMEOUT_MS = 1_200_000;
+/** The first run builds the release host around this app (up to 30 minutes); a later one reuses it. */
+const PACKAGE_TIMEOUT_MS = 1_800_000;
 /** It runs asynchronously: a synchronous child blocks the worker until Vitest gives up on it. */
 const execFileAsync = promisify(execFile);
+
+/** Streams live logs without `maxBuffer`; a non-zero exit, signal or spawn error rejects clearly. */
+// The e2e tsconfig lib predates ES2024, so `Promise.withResolvers` is unavailable here.
+function packageApp(): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("nsh", ["package", "--target", "macos", "--sign", "-"], { cwd: DESKTOP, stdio: "inherit" });
+    child.on("error", (error) => reject(new Error(`nsh package failed to spawn: ${error.message}`)));
+    child.on("close", (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(signal ? `nsh package killed by signal ${signal}` : `nsh package exited with code ${code}`));
+    });
+  });
+}
 
 interface PackagedUpdater {
   readonly id: string;
@@ -76,7 +89,7 @@ const EXPECTED_FILES = [
 
 describe.skipIf(process.platform !== "darwin")("the signed updater's packaged app", () => {
   beforeAll(async () => {
-    await execFileAsync("nsh", ["package", "--target", "macos", "--sign", "-"], { cwd: DESKTOP, maxBuffer: 32 * 1024 * 1024 });
+    await packageApp();
   }, PACKAGE_TIMEOUT_MS);
 
   it("holds one executable and only its plists, JSON configs and bytecode", () => {
