@@ -590,10 +590,14 @@ it("builds, bundles and re-signs mstar-factory-mind before the 2-Mach-O complian
   const macosText = readFileSync(join(WORKFLOWS, "macos.yml"), "utf8");
   const packageStep = stepStart("Package, sign, notarize, staple and assess the app");
   const complianceStep = stepStart("Check packaged bundle compliance");
-  expect(RUN_PACKAGE).toContain("cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml");
-  expect(RUN_PACKAGE).toContain('cp apps/desktop/ext/mstar-factory-mind/target/release/mstar-factory-mind "$APP/Contents/MacOS/mstar-factory-mind"');
-  const buildIndex = RUN_PACKAGE.indexOf("cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml");
-  const copyIndex = RUN_PACKAGE.indexOf('cp apps/desktop/ext/mstar-factory-mind/target/release/mstar-factory-mind "$APP/Contents/MacOS/mstar-factory-mind"');
+  // install-nsh exports CARGO_TARGET_DIR, so the copy must honour it instead of the crate-local target path.
+  const MIND_BUILD = "cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml";
+  const MIND_TARGET = 'MIND_TARGET="${CARGO_TARGET_DIR:-apps/desktop/ext/mstar-factory-mind/target}"';
+  const MIND_COPY = 'cp "$MIND_TARGET/release/mstar-factory-mind" "$APP/Contents/MacOS/mstar-factory-mind"';
+  expect(RUN_PACKAGE).toContain(MIND_TARGET);
+  expect(RUN_PACKAGE).toContain(MIND_COPY);
+  const buildIndex = RUN_PACKAGE.indexOf(MIND_BUILD);
+  const copyIndex = RUN_PACKAGE.indexOf(MIND_COPY);
   const resignIndex = RUN_PACKAGE.indexOf('codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"');
   expect(buildIndex).toBeGreaterThan(-1);
   expect(copyIndex).toBeGreaterThan(buildIndex);
@@ -605,12 +609,16 @@ it("builds, bundles and re-signs mstar-factory-mind before the 2-Mach-O complian
     expect(text).toContain("CFBundleExecutable");
     expect(text).toContain('for forbidden in ("node", "dsh", "hc")');
     expect(text).not.toContain("if len(macho) != 1:");
+    expect(text).toContain(MIND_TARGET);
+    expect(text).toContain(MIND_COPY);
   }
-  const macBuild = macosText.indexOf("cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml");
-  const macCopy = macosText.indexOf('cp apps/desktop/ext/mstar-factory-mind/target/release/mstar-factory-mind "$APP/Contents/MacOS/mstar-factory-mind"');
+  const macBuild = macosText.indexOf(MIND_BUILD);
+  const macTarget = macosText.indexOf(MIND_TARGET);
+  const macCopy = macosText.indexOf(MIND_COPY);
   const macResign = macosText.indexOf('codesign --force --deep --sign - "$APP"');
   expect(macBuild).toBeGreaterThan(-1);
-  expect(macCopy).toBeGreaterThan(macBuild);
+  expect(macTarget).toBeGreaterThan(macBuild);
+  expect(macCopy).toBeGreaterThan(macTarget);
   expect(macResign).toBeGreaterThan(macCopy);
 }, 60_000);
 
