@@ -34,11 +34,13 @@ impl Updater {
         }
     }
 
-    /// Prepares one install of `target` (and `build` when the update names one): defers while the
-    /// in-process Hub has `active_work` tasks in flight or another attempt is live, then copies
-    /// the app aside and starts the rollback helper. Answers `{ status: "prepared" | "deferred" |
-    /// "unavailable", code, reason }`; a deferred or unavailable answer leaves the app and the
-    /// state directory untouched.
+    /// Prepares one install of `target` (and `build` when the update names one). Defers while the
+    /// in-process Hub has `active_work` tasks in flight (`deferred`/`HUB_ACTIVE_WORK`); refuses
+    /// `UPDATE_IN_PROGRESS` for another live attempt (helper alive or unsettled health file) and
+    /// `PENDING_APP_MISMATCH` for a foreign marker. On success copies the app to `backups/`, writes
+    /// the marker and starts the rollback helper. Answers `{ status: "prepared" | "deferred" |
+    /// "unavailable", code, reason }` (`prepared` also carries `target` and `backup`); a deferred
+    /// or unavailable answer leaves the app and state directory untouched.
     pub async fn prepare_update(target: String, build: Option<u64>, active_work: u64) -> String {
         off_locator(move |locator| {
             coordinator::prepare(&locator, &Limits::default(), &target, build, active_work)
@@ -55,15 +57,24 @@ impl Updater {
         off_locator(|locator| coordinator::begin_install(&locator)).await
     }
 
+    /// Settles the running installed target: writes the health file (stopping the helper from
+    /// restoring), waits for the helper to exit (timeout → `waiting`/`HELPER_STILL_RUNNING`), then
+    /// removes the backup, marker, health file, `install_started`, `expired` and cancel files. No
+    /// marker → `idle`/`NO_PENDING_UPDATE`; a foreign marker refuses `PENDING_APP_MISMATCH`; the
+    /// previous bundle refuses `PENDING_TARGET_MISMATCH` (withdrawable via `cancel_update`) and a
+    /// third bundle refuses `PENDING_BUNDLE_MISMATCH`.
     /// Answers `{ status: "cleared" | "idle" | "waiting" | "unavailable", code, reason }`.
     pub async fn complete_update() -> String {
         off_locator(|locator| coordinator::complete(&locator, &Limits::default())).await
     }
 
-    /// Withdraws an attempt whose install never happened — `installAndRestart` refused, the app
-    /// was quit before the replacement, or the user changed their mind: the helper stops
-    /// supervising and the state is settled. Only this app's own marker is withdrawable:
-    /// another bundle's attempt answers `PENDING_APP_MISMATCH` untouched. Answers
+    /// Withdraws an attempt whose install never happened — `installAndRestart` refused, the app was
+    /// quit before the replacement, or the user changed their mind — only while the running bundle
+    /// is the attempt's previous bundle: writes the cancel request, waits for the helper to stop
+    /// (timeout → `unavailable`/`ROLLBACK_PENDING`), then settles and answers `cancelled`. Before
+    /// any state is written, a foreign marker refuses `PENDING_APP_MISMATCH`, the installed target
+    /// refuses `PENDING_TARGET_ALREADY_RUNNING` and a third bundle refuses
+    /// `PENDING_BUNDLE_MISMATCH`; no marker answers `idle`/`NO_PENDING_UPDATE`. Answers
     /// `{ status: "cancelled" | "idle" | "unavailable", code, reason }`.
     pub async fn cancel_update() -> String {
         off_locator(|locator| coordinator::cancel(&locator, &Limits::default())).await
