@@ -1,6 +1,6 @@
 ---
 kind: "autonomy"
-sync_commit: "4227fe7f38069fe568c8e95e32635d8e6632d3fb"
+sync_commit: "d94b03a46581f964f64834e61ae9a2810b7b4cf0"
 covered_paths:
   - ".agents/AGENTS.md"
   - "apps/desktop/nsh.json"
