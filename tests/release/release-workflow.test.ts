@@ -597,10 +597,12 @@ it("builds, bundles and re-signs mstar-factory-mind before the 2-Mach-O complian
   expect(RUN_PACKAGE).toContain(MIND_TARGET);
   expect(RUN_PACKAGE).toContain(MIND_COPY);
   const buildIndex = RUN_PACKAGE.indexOf(MIND_BUILD);
+  const targetIndex = RUN_PACKAGE.indexOf(MIND_TARGET);
   const copyIndex = RUN_PACKAGE.indexOf(MIND_COPY);
   const resignIndex = RUN_PACKAGE.indexOf('codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"');
   expect(buildIndex).toBeGreaterThan(-1);
-  expect(copyIndex).toBeGreaterThan(buildIndex);
+  expect(targetIndex).toBeGreaterThan(buildIndex);
+  expect(copyIndex).toBeGreaterThan(targetIndex);
   expect(resignIndex).toBeGreaterThan(copyIndex);
   expect(packageStep).toBeLessThan(complianceStep);
   // Both workflows enforce the strict 2-Mach-O allowlist and reject Node/dsh/hc.
