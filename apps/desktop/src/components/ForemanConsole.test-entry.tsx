@@ -12,6 +12,7 @@ import type { MindcoreHandlePort } from "../../../../packages/hub/src/mindcore-p
 import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
 import type { CellId, FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { ExternalBrainModelPreference } from "../../../../packages/hub/src/external-brain-port.ts";
+import type { TurnAdmission } from "../../../../packages/hub/src/foreman-resident.ts";
 import { ForemanConsole } from "./ForemanConsole";
 import {
   registerSceneRenderer,
@@ -803,7 +804,9 @@ function createFakeHub(options?: {
       consoleSendLog.set([...consoleSendLog(), text]);
       if (consoleSendFail()) return { status: "busy" };
       if (text.includes("模拟拒绝")) return { status: "busy" };
-      if (text.includes("未知拒绝")) return { status: "refused", reason: "UNKNOWN_REFUSAL_CODE" };
+      if (text.includes("未知拒绝")) {
+        return { status: "refused", reason: "UNKNOWN_REFUSAL_CODE" } as unknown as TurnAdmission;
+      }
       pushChief("human", text);
       chiefLastHuman = text;
       if (text.includes("告警")) {

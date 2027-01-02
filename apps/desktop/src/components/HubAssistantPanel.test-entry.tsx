@@ -283,6 +283,12 @@ mount(() => (
           <Text class="text-(length:--text-label) text-ink">r3</Text>
         </Button>
         <Button
+          testID="probe-route-taking-over"
+          onPress={() => routeNotice.set({ kind: "taking_over", alias: "ops-lead", actorId: "t2fb", seq: 3 })}
+        >
+          <Text class="text-(length:--text-label) text-ink">r3b</Text>
+        </Button>
+        <Button
           testID="probe-route-unknown"
           onPress={() => routeNotice.set({ kind: "unknown", alias: "ghost-x", seq: 4 })}
         >

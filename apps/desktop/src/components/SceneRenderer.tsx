@@ -9,7 +9,7 @@ import {
   TableHeader,
   TableRow,
 } from "nsh/base";
-import { bossRoleLabel } from "../console-state-copy";
+import { DEFAULT_ASSISTANT_NAME, bossRoleLabel } from "../console-state-copy";
 import {
   bossMachineName,
   formatSceneElapsed,
@@ -80,6 +80,7 @@ export interface SceneRendererProps {
   readonly events: readonly SceneEventIR[];
   readonly actions: SceneRenderActions;
   readonly detailMode: boolean;
+  readonly assistantName?: string;
 }
 
 export interface SceneRenderer {
@@ -103,10 +104,10 @@ const BUTTON_ACCENT = `${BUTTON_BASE} border-accent bg-surface-raised`;
 const BUTTON_WARN = `${BUTTON_BASE} border-warn bg-surface`;
 
 const ROLE_LABELS: Readonly<Record<SceneActorRole, string>> = {
-  orche: "总管",
-  pm: "开发",
-  mgr: "核验",
-  drt: "专项",
+  orche: "工头",
+  pm: "项目经理",
+  mgr: "验证管家",
+  drt: "执行席位",
   external: "外部协作",
 };
 
@@ -310,6 +311,7 @@ function SummaryCard(props: {
   readonly ir: FactorySceneIR;
   readonly events: readonly SceneEventIR[];
   readonly detailMode: boolean;
+  readonly assistantName?: string;
 }) {
   const summary = () => props.ir.summary;
   const pendingExperience = () => props.ir.memories.reduce((total, memory) => total + memory.pendingCount, 0);
@@ -318,7 +320,7 @@ function SummaryCard(props: {
     <View testID="scene-summary-card" class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3">
       <View class="flex-row items-center justify-between gap-2">
         <Text class="text-(length:--text-label) font-semibold text-accent">此刻全局速览</Text>
-        <Text class="text-(length:--text-label) text-ink-faint">{`小星 · ${cue().label}`}</Text>
+        <Text class="text-(length:--text-label) text-ink-faint">{`${props.assistantName ?? DEFAULT_ASSISTANT_NAME} · ${cue().label}`}</Text>
       </View>
       <View class="flex-row flex-wrap gap-4">
         <Text class="text-(length:--text-label) font-semibold text-accent">{`${summary().runningActors} 条线在推进`}</Text>
@@ -3357,7 +3359,7 @@ function PlainListCanvas(props: SceneRendererProps) {
     <Scroll testID="scene-plain-list" class="min-h-0 flex-1 bg-surface font-sans">
       <View class="gap-4 p-4 pb-8">
         <Text class="text-(length:--text-heading) font-semibold text-ink">列表视图</Text>
-        <SummaryCard ir={ir()} events={events()} detailMode={detailMode()} />
+        <SummaryCard ir={ir()} events={events()} detailMode={detailMode()} assistantName={props.assistantName} />
 
         <Table testID="scene-plain-table" accessibilityLabel="事项列表" class="w-full border border-edge bg-surface-raised">
           <TableHeader>
@@ -3499,6 +3501,7 @@ export function SceneRendererSurface(
         events={props.events}
         actions={props.actions}
         detailMode={props.detailMode}
+        assistantName={props.assistantName}
       />
     );
   };

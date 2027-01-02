@@ -4,6 +4,7 @@ import type { AttachedRepo } from "../factory-exec";
 import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { SingleProcessHub } from "../single-process-hub";
 import { factoryRefusalText } from "../console-state";
+import { DEFAULT_ASSISTANT_NAME } from "../console-state-copy";
 import type { SceneHubV08Extensions } from "../console-state-ports";
 import { DecorativeGlyph, MiniIcon, SettingsRow, SettingsSection } from "./ui-primitives";
 
@@ -18,6 +19,7 @@ export interface RepoMountPanelProps {
   readonly engineDispatchNotice?: string | null;
   readonly onClose?: () => void;
   readonly detailMode?: boolean;
+  readonly assistantName?: string;
 }
 
 export interface RepoProjectGroup {
@@ -98,6 +100,7 @@ export async function executeLaunchOrche(input: {
   readonly repoHandle: string | null | undefined;
   readonly task: string;
   readonly onFallbackLaunchOrche?: (factoryId: string) => void;
+  readonly assistantName?: string;
 }): Promise<{ readonly launched: boolean; readonly clearDraft: boolean; readonly notice: string }> {
   const trimmedTask = input.task.trim();
   if (trimmedTask === "") {
@@ -116,7 +119,7 @@ export async function executeLaunchOrche(input: {
         return {
           launched: false,
           clearDraft: false,
-          notice: "一键开工头接口暂未接入，已转入小星派活入口并填入草稿，确认后发送",
+          notice: `一键开工头接口暂未接入，已转入${input.assistantName ?? DEFAULT_ASSISTANT_NAME}派活入口并填入草稿，确认后发送`,
         };
       }
       return {
@@ -214,11 +217,11 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
       if (!showDetail()) return `所属项目：${factory?.name ?? factoryIdValue}`;
       return factory !== undefined ? `所属项目：${factory.name} (${factoryIdValue})` : `所属项目：${factoryIdValue}`;
     }
-    if (factoryIdValue === null) return "未绑定工厂";
+    if (factoryIdValue === null) return "未绑定项目";
     const factory = allFactories().find((item) => item.id === factoryIdValue);
     return factory !== undefined
-      ? `绑定工厂：${factory.name} (${factoryIdValue})`
-      : `绑定工厂：${factoryIdValue}`;
+      ? `绑定项目：${factory.name} (${factoryIdValue})`
+      : `绑定项目：${factoryIdValue}`;
   };
 
   effect(() => {
@@ -399,6 +402,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
         repoHandle: trimmedRepoHandle,
         task: trimmedTask,
         onFallbackLaunchOrche: props.onFallbackLaunchOrche,
+        assistantName: props.assistantName ?? DEFAULT_ASSISTANT_NAME,
       });
       if (props.hub !== hub) return;
       projectNotice.set({
@@ -679,7 +683,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
                 </View>
                 <View testID="repo-factory-selector" class="flex-row flex-wrap items-center gap-1.5 px-1">
                   <Text class="text-(length:--text-label) text-ink-dim">
-                    {pageMode() ? "关联到项目" : "绑定工厂"}
+                    {pageMode() ? "关联到项目" : "绑定项目"}
                   </Text>
                   {allFactories().map((factory) => {
                     const isSelected = effectiveFactoryId() === factory.id;

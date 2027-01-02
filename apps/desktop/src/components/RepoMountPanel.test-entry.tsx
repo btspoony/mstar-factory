@@ -92,7 +92,7 @@ mount(() => (
     defaultSize={{ width: 720, height: 560 }}
     minSize={{ width: 720, height: 560 }}
   >
-    <View class="relative h-full w-full bg-surface">
+    <View class="relative h-full w-full bg-surface" style={fallbackEnabled() ? { height: 480 } : undefined}>
       <Button testID="repo-reopen" onPress={() => open.set(true)}>
         <Text class="text-(length:--text-copy) text-ink">重开</Text>
       </Button>

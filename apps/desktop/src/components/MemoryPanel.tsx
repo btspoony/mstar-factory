@@ -1,7 +1,7 @@
 import { Text, View, signal } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { MindcoreCandidateUiPort } from "../console-state-ports";
-import { stripMstarIntentBlock } from "../console-state-copy";
+import { DEFAULT_ASSISTANT_NAME, stripMstarIntentBlock } from "../console-state-copy";
 import { DecorativeGlyph, SegmentedTabs, SettingsRow, SettingsSection } from "./ui-primitives";
 
 export interface MemoryPanelScope {
@@ -32,6 +32,7 @@ export interface MemoryPanelProps {
   readonly onKeepAll: (scopeId: string) => void;
   readonly onSync: (item: MemoryPanelItem, targetScopeId: string) => void;
   readonly detailMode?: boolean;
+  readonly assistantName?: string;
   readonly mindcoreLiveConnected?: boolean;
   readonly mcpBinaryAvailable?: boolean;
   readonly mcpCommandHint?: string;
@@ -129,6 +130,7 @@ const STATUS_FILTER_OPTIONS: readonly {
  * Canvas slide-over drawer. All data and callbacks are injected via props.
  */
 export function MemoryPanel(props: MemoryPanelProps) {
+  const assistantName = () => props.assistantName ?? DEFAULT_ASSISTANT_NAME;
   const query = signal("");
   const statusFilter = signal<MemoryStatusFilter>("all");
   const inDrawer = () => props.inDrawer === true;
@@ -187,7 +189,7 @@ export function MemoryPanel(props: MemoryPanelProps) {
             记忆与经验
           </Text>
           <Text testID="memory-page-subtitle" class="text-(length:--text-label) text-ink-dim">
-            管理小星在每个项目中记住的偏好。
+            {`管理${assistantName()}在每个项目中记住的偏好。`}
           </Text>
         </View>
       ) : null}

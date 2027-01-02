@@ -479,6 +479,7 @@ function Shell() {
       mstarView: {},
       target: { id: engineId, executable: engineId },
       resolveChiefModel: () => prefs()?.model ?? null,
+      assistantName: () => assistantName(),
       sessionRequest: (factoryId) => {
         const paths = factoryPaths(effectiveDataDir, factoryId);
         const model = prefs()?.model;
