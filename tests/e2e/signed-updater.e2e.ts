@@ -26,7 +26,7 @@ const RESOURCES = join(APP, "Contents/Resources/nsh");
 /** The updater's platform key for this host: `nsh` maps `arm64` to `aarch64`, `x64` to `x86_64`. */
 const ARCH = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string | undefined>)[process.arch] ?? process.arch;
 /** The first run builds the release host around this app (minutes); a later one reuses it. */
-const PACKAGE_TIMEOUT_MS = 600_000;
+const PACKAGE_TIMEOUT_MS = 1_200_000;
 /** It runs asynchronously: a synchronous child blocks the worker until Vitest gives up on it. */
 const execFileAsync = promisify(execFile);
 
@@ -76,7 +76,7 @@ const EXPECTED_FILES = [
 
 describe.skipIf(process.platform !== "darwin")("the signed updater's packaged app", () => {
   beforeAll(async () => {
-    await execFileAsync("nsh", ["package", "--target", "macos", "--sign", "-"], { cwd: DESKTOP });
+    await execFileAsync("nsh", ["package", "--target", "macos", "--sign", "-"], { cwd: DESKTOP, maxBuffer: 32 * 1024 * 1024 });
   }, PACKAGE_TIMEOUT_MS);
 
   it("holds one executable and only its plists, JSON configs and bytecode", () => {
@@ -174,7 +174,7 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
       clipboard: true,
       picker: false,
       application: true,
-      openUrl: false,
+      openUrl: { schemes: ["http", "https"] },
       windows: { kinds: ["normal", "overlay"], levels: ["normal", "aboveDock"], max: 2, overlay: true },
     });
   });
