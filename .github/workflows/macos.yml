@@ -87,7 +87,8 @@ jobs:
           set -euo pipefail
           cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml
           APP="apps/desktop/.nsh/out/Morning Star Factory.app"
-          cp apps/desktop/ext/mstar-factory-mind/target/release/mstar-factory-mind "$APP/Contents/MacOS/mstar-factory-mind"
+          MIND_TARGET="${CARGO_TARGET_DIR:-apps/desktop/ext/mstar-factory-mind/target}"
+          cp "$MIND_TARGET/release/mstar-factory-mind" "$APP/Contents/MacOS/mstar-factory-mind"
           chmod 755 "$APP/Contents/MacOS/mstar-factory-mind"
           codesign --force --deep --sign - "$APP"
       - name: Inspect the packaged host
