@@ -28,7 +28,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cargo/git
-          key: cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-${{ github.job }}
           restore-keys: |
             cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-
             cargo-git-${{ runner.os }}-${{ runner.arch }}-
@@ -43,18 +43,31 @@ jobs:
         with:
           version: v0.12.0
           build-kind: test
+          save-cache: false
       - run: pnpm install --frozen-lockfile
       - name: Desktop app tests on the macOS development host
         run: cd apps/desktop && nsh test App.test.tsx --target macos
       - name: Native updater coordinator tests
         run: cargo test --manifest-path apps/desktop/ext/updater-native/Cargo.toml
+      - name: Prune the Cargo target cache
+        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        run: bash .github/scripts/prune-cargo-target.sh
+      - name: Save the pruned Cargo target cache
+        # Pruning runs from .github/scripts/prune-cargo-target.sh above; skip saving on an exact hit.
+        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CARGO_TARGET_DIR }}
+          key: ${{ env.CARGO_TARGET_CACHE_KEY }}
 
-  package:
+  build-factory-mind:
     runs-on: macos-15
-    # Leave headroom for cold release builds so packaging does not time out mid-compile.
+    # Companion release build runs alongside host packaging instead of after it.
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,7 +75,50 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cargo/git
-          key: cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-${{ github.job }}
+          restore-keys: |
+            cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-
+            cargo-git-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/install-nsh
+        with:
+          version: v0.12.0
+          build-kind: companion
+          save-cache: false
+      - name: Build the Factory Mind companion binary
+        run: cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mstar-factory-mind-macos
+          path: ${{ env.CARGO_TARGET_DIR }}/release/mstar-factory-mind
+          if-no-files-found: error
+      - name: Prune the Cargo target cache
+        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        run: bash .github/scripts/prune-cargo-target.sh
+      - name: Save the pruned Cargo target cache
+        # Pruning runs from .github/scripts/prune-cargo-target.sh above; skip saving on an exact hit.
+        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CARGO_TARGET_DIR }}
+          key: ${{ env.CARGO_TARGET_CACHE_KEY }}
+
+  package-host:
+    runs-on: macos-15
+    # Leave headroom for cold runner builds without Fat LTO (the formal release keeps Fat LTO).
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RUNNER_LTO: "off"
+      CARGO_PROFILE_RUNNER_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RUNNER_OPT_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-${{ github.job }}
           restore-keys: |
             cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-
             cargo-git-${{ runner.os }}-${{ runner.arch }}-
@@ -77,15 +133,58 @@ jobs:
         with:
           version: v0.12.0
           build-kind: release
+          save-cache: false
       - run: pnpm install --frozen-lockfile
       - name: Package the local macOS app
         run: cd apps/desktop && nsh package --target macos --sign -
       - name: Signed updater end-to-end
-        run: pnpm e2e
+        run: MSTAR_E2E_SKIP_PACKAGE=1 pnpm e2e
+      - name: Archive the packaged host for the bundle job
+        run: |
+          set -euo pipefail
+          APP="apps/desktop/.nsh/out/Morning Star Factory.app"
+          test -d "$APP"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "apps/desktop/.nsh/out/macos-packaged-app.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-packaged-app
+          path: apps/desktop/.nsh/out/macos-packaged-app.zip
+          if-no-files-found: error
+      - name: Prune the Cargo target cache
+        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        run: bash .github/scripts/prune-cargo-target.sh
+      - name: Save the pruned Cargo target cache
+        # Pruning runs from .github/scripts/prune-cargo-target.sh above; skip saving on an exact hit.
+        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CARGO_TARGET_DIR }}
+          key: ${{ env.CARGO_TARGET_CACHE_KEY }}
+
+  bundle:
+    needs: [package-host, build-factory-mind]
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-packaged-app
+          path: apps/desktop/.nsh/out
+      - uses: actions/download-artifact@v4
+        with:
+          name: mstar-factory-mind-macos
+          path: apps/desktop/ext/mstar-factory-mind/target/release
+      - name: Unpack the packaged host bundle
+        run: |
+          set -euo pipefail
+          ditto -x -k "apps/desktop/.nsh/out/macos-packaged-app.zip" "apps/desktop/.nsh/out"
+          test -d "apps/desktop/.nsh/out/Morning Star Factory.app"
       - name: Build and bundle the Factory Mind companion binary
         run: |
           set -euo pipefail
-          cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml
           APP="apps/desktop/.nsh/out/Morning Star Factory.app"
           MIND_TARGET="${CARGO_TARGET_DIR:-apps/desktop/ext/mstar-factory-mind/target}"
           cp "$MIND_TARGET/release/mstar-factory-mind" "$APP/Contents/MacOS/mstar-factory-mind"
