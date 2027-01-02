@@ -1083,7 +1083,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             ok: false,
             connected: false,
             persisted: false,
-            message: `团队终端接管接口尚未接入，暂无法接管 ${request.address}。`,
+            message: `终端接管桥接尚未接入，暂无法接管 ${request.address}。`,
           };
         }
         const res = await pending;
