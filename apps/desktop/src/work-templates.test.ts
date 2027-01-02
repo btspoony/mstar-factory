@@ -46,9 +46,9 @@ const MINDCORE = {
 test("exports canonical 4-card role model, 12 leaf roles, and task route map", () => {
   expect(CORE_ROLE_CARD_DEFS.map((c) => `${c.id}:${c.sessionRole}:${c.label}`)).toEqual([
     "foreman:orche:工头",
-    "pm:pm:研发",
-    "mgr:mgr:管理",
-    "drt:drt:专家",
+    "pm:pm:项目经理",
+    "mgr:mgr:验证管家",
+    "drt:drt:执行席位",
   ]);
   expect(CANONICAL_LEAF_ROLES).toHaveLength(12);
   expect(DEFAULT_LEAF_ROLE_MODE).toBe("inherit-plugin");
@@ -314,9 +314,12 @@ test("renderTeamDivisionGuidance includes roles, engines, model guidance and hc 
   const withModel = renderTeamDivisionGuidance(SAMPLE_TEMPLATE, {
     modelPreference: { provider: "openai", modelId: "gpt-5" },
   });
-  expect(withModel).toContain("foreman");
+  expect(withModel).toContain("foreman（工头 / session_role=orche）: codex");
+  expect(withModel).toContain("pm（项目经理 / session_role=pm）: claude");
+  expect(withModel).toContain("mgr（验证管家 / session_role=mgr）: opencode");
+  expect(withModel).not.toContain("管理 / session_role=mgr");
+  expect(withModel).not.toContain("研发 / session_role=pm");
   expect(withModel).toContain("codex");
-  expect(withModel).toContain("mgr（管理 / session_role=mgr）: opencode");
   expect(withModel).toContain("openai/gpt-5");
   expect(withModel).toContain("hc run --parent");
   expect(withModel).toContain("inherit-plugin");

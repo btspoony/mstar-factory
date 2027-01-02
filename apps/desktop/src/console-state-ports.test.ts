@@ -164,7 +164,8 @@ test("hub scope review and absorbAll prefer hub candidate methods when available
   failReview = true;
   const failed = await ports.mindcore.review("hub", "cand-hub-2", "drop");
   expect(failed).toMatchObject({ ok: false, persisted: false });
-  expect(failed.message).toContain("UNAVAILABLE");
+  expect(failed.message).not.toContain("UNAVAILABLE");
+  expect(failed.message).not.toContain("（");
 });
 
 test("hub scope absorbAll updates only promotedIds and reports partial failure truthfully", async () => {
@@ -185,7 +186,8 @@ test("hub scope absorbAll updates only promotedIds and reports partial failure t
   const result = await ports.mindcore.absorbAll("hub");
   expect(result).toMatchObject({ ok: false, persisted: true });
   expect(result.message).toContain("已记住 1 条");
-  expect(result.message).toContain("UNAVAILABLE");
+  expect(result.message).not.toContain("UNAVAILABLE");
+  expect(result.message).not.toContain("（");
   expect(result.snapshot?.rev).toBe(2);
   expect(result.snapshot?.candidates.find((item) => item.id === "cand-hub-1")?.status).toBe(
     "promoted",
@@ -253,7 +255,8 @@ test("mstarView.open passes the target factory mounted repoHandle to bridge.open
   expect(openCalls[0]).toEqual({ deeplinkPath: "/", repoHandle: "repo_beta" });
   const unbound = await ports.mstarView.open({ factoryId: "f-other", nodeId: "n2" });
   expect(unbound.ok).toBe(false);
-  expect(unbound.message).toContain("目标工厂未绑定仓库");
+  expect(unbound.message).toContain("目标项目未绑定仓库");
+  expect(unbound.message).not.toContain("工厂");
   expect(openCalls).toHaveLength(1);
   expect((await ports.mstarView.open({ factoryId: "f-unbound", nodeId: "n3" })).ok).toBe(true);
   expect(openCalls[1]).toEqual({ deeplinkPath: "/", repoHandle: "repo_unbound" });
@@ -656,7 +659,8 @@ test("factory scope absorbAll reports native review partial failure truthfully",
   expect(absorbs).toEqual([]);
   expect(result).toMatchObject({ ok: false, connected: true, persisted: true });
   expect(result.message).toContain("已记住 1 条");
-  expect(result.message).toContain("UNAVAILABLE");
+  expect(result.message).not.toContain("UNAVAILABLE");
+  expect(result.message).not.toContain("（");
   expect(result.snapshot?.rev).toBe(2);
   expect(result.snapshot?.candidates.find((item) => item.id === "ext-1")?.status).toBe(
     "promoted",
@@ -682,8 +686,49 @@ test("factory scope absorbAll reports native listCandidates failure truthfully",
   const ports = createDefaultV3Ports({ hub: hubOf({ factoryMind: () => factoryHandle }) });
   const result = await ports.mindcore.absorbAll("factory-alpha");
   expect(result).toMatchObject({ ok: false, persisted: false });
-  expect(result.message).toContain("UNAVAILABLE");
+  expect(result.message).not.toContain("UNAVAILABLE");
+  expect(result.message).not.toContain("（");
   expect(absorbCalls).toBe(0);
+});
+
+test("port failure messages never leak raw codes or Herdr, and success takeover copy hides Herdr", async () => {
+  let next: { ok: boolean; code?: string; value?: { focused: boolean; address: string } } = {
+    ok: false,
+    code: "IO_FAILED",
+  };
+  const ports = createDefaultV3Ports({
+    hub: hubOf({
+      herdrFocus: async () => next,
+    }),
+  });
+  for (const code of ["IO_FAILED", "TIMEOUT", "HERDR_NOT_INSTALLED", "HERDR_UNAVAILABLE", "HERDR_FOCUS_FAILED"]) {
+    next = { ok: false, code };
+    const failed = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a1" });
+    expect(failed).toMatchObject({ ok: false, persisted: false });
+    expect(failed.message).not.toContain(code);
+    expect(failed.message).not.toContain("（");
+    expect(failed.message).not.toContain("Herdr");
+  }
+  next = { ok: true, value: { focused: true, address: "t3a1" } };
+  const ok = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a1" });
+  expect(ok).toMatchObject({ ok: true, persisted: true });
+  expect(ok.message).toContain("接管");
+  expect(ok.message).not.toContain("Herdr");
+});
+
+test("mindcore.adoptPreview reports clean project copy for missing source capability", async () => {
+  const ports = createDefaultV3Ports({
+    hub: hubOf({
+      factoryMind: () => ({ mindId: "mind-src", principalId: "principal-src" }),
+    }),
+  });
+  const missingCapability = await ports.mindcore.adoptPreview!("factory-dst", "factory-src");
+  expect(missingCapability).toMatchObject({ ok: false, persisted: false });
+  expect(missingCapability.message).toBe("源项目偏好接口缺少读取能力，无法预览可同步经验。");
+
+  const missingSource = await ports.mindcore.adoptPreview!("factory-dst", "nowhere");
+  expect(missingSource).toMatchObject({ ok: false, persisted: false });
+  expect(missingSource.message).not.toContain("工厂");
 });
 
 test("readHcLabelSyncEnabled defaults on and honors present, false and throwing accessors", () => {
