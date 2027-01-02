@@ -46,15 +46,17 @@ jobs:
           save-cache: false
       - run: pnpm install --frozen-lockfile
       - name: Desktop app tests on the macOS development host
+        id: macos-app-tests
         run: cd apps/desktop && nsh test App.test.tsx --target macos
       - name: Native updater coordinator tests
+        id: updater-tests
         run: cargo test --manifest-path apps/desktop/ext/updater-native/Cargo.toml
       - name: Prune the Cargo target cache
-        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        if: always() && steps.macos-app-tests.outcome == 'success' && steps.updater-tests.outcome == 'success' && env.CARGO_TARGET_CACHE_HIT != 'true'
         run: bash .github/scripts/prune-cargo-target.sh
       - name: Save the pruned Cargo target cache
         # Pruning runs from .github/scripts/prune-cargo-target.sh above; skip saving on an exact hit.
-        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        if: always() && steps.macos-app-tests.outcome == 'success' && steps.updater-tests.outcome == 'success' && env.CARGO_TARGET_CACHE_HIT != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
@@ -85,6 +87,7 @@ jobs:
           build-kind: companion
           save-cache: false
       - name: Build the Factory Mind companion binary
+        id: build
         run: cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml
       - uses: actions/upload-artifact@v4
         with:
@@ -92,11 +95,11 @@ jobs:
           path: ${{ env.CARGO_TARGET_DIR }}/release/mstar-factory-mind
           if-no-files-found: error
       - name: Prune the Cargo target cache
-        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        if: always() && steps.build.outcome == 'success' && env.CARGO_TARGET_CACHE_HIT != 'true'
         run: bash .github/scripts/prune-cargo-target.sh
       - name: Save the pruned Cargo target cache
         # Pruning runs from .github/scripts/prune-cargo-target.sh above; skip saving on an exact hit.
-        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        if: always() && steps.build.outcome == 'success' && env.CARGO_TARGET_CACHE_HIT != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
@@ -132,10 +135,11 @@ jobs:
       - uses: ./.github/actions/install-nsh
         with:
           version: v0.12.0
-          build-kind: release
+          build-kind: daily
           save-cache: false
       - run: pnpm install --frozen-lockfile
       - name: Package the local macOS app
+        id: package
         run: cd apps/desktop && nsh package --target macos --sign -
       - name: Signed updater end-to-end
         run: MSTAR_E2E_SKIP_PACKAGE=1 pnpm e2e
@@ -151,11 +155,11 @@ jobs:
           path: apps/desktop/.nsh/out/macos-packaged-app.zip
           if-no-files-found: error
       - name: Prune the Cargo target cache
-        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        if: always() && steps.package.outcome == 'success' && env.CARGO_TARGET_CACHE_HIT != 'true'
         run: bash .github/scripts/prune-cargo-target.sh
       - name: Save the pruned Cargo target cache
         # Pruning runs from .github/scripts/prune-cargo-target.sh above; skip saving on an exact hit.
-        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        if: always() && steps.package.outcome == 'success' && env.CARGO_TARGET_CACHE_HIT != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.CARGO_TARGET_DIR }}

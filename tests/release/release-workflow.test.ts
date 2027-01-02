@@ -910,6 +910,12 @@ function saveSurface(step: string): string {
   return [step, ...extra].join("\n");
 }
 
+/** A step's normalized `if:` expression with `${{ }}` stripped and whitespace collapsed. */
+function ifConditionOf(step: string): string {
+  const raw = /^\s*if:\s*(.*)$/m.exec(step)?.[1] ?? "";
+  return raw.replace(/^\$\{\{\s*/, "").replace(/\s*\}\}$/, "").replace(/\s+/g, " ").trim();
+}
+
 it("disables Fat LTO for the daily macOS package host and compiles the companion without it", () => {
   const jobs = jobBlocks("macos.yml");
   const host = jobs.get("package-host") ?? "";
@@ -950,6 +956,8 @@ it("keeps the formal release workflow free of the daily build-speed profile over
   expect(overrides).toEqual([]);
   // release.yml keeps the action's default save path (no save-cache override).
   expect(release).not.toContain("save-cache");
+  const releaseInstall = stepsWith(release, "actions/install-nsh").join("\n");
+  expect(releaseInstall, "release.yml keeps its Fat-LTO build-kind cache").toMatch(/build-kind:\s*"?release"?/);
 });
 
 it("runs the macOS companion build and host packaging in parallel behind a downstream bundle job", () => {
@@ -971,6 +979,9 @@ it("runs the macOS companion build and host packaging in parallel behind a downs
   expect(mind).toContain("cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml");
   const mindInstall = stepsWith(mind, "actions/install-nsh").join("\n");
   expect(mindInstall, "the companion keeps its own install-nsh cache").toMatch(/build-kind:\s*"?companion"?/);
+  const hostInstall = stepsWith(host, "actions/install-nsh").join("\n");
+  expect(hostInstall, "the daily host isolates its cache from release.yml's Fat-LTO cache").toMatch(/build-kind:\s*"?daily"?/);
+  expect(hostInstall, "the daily host must not share release.yml's build-kind").not.toMatch(/build-kind:\s*"?release"?/);
   expect(mind).toContain("actions/upload-artifact");
   expect(host).toContain("nsh package --target macos --sign -");
   expect(host).toContain("pnpm e2e");
@@ -1040,7 +1051,19 @@ it("saves the pruned target cache at the end of each cache-enabled CI and macOS 
       expect(block, `${file} ${name} passes save-cache: false`).toMatch(/save-cache:\s*["']?false["']?/);
       const step = lastStep(block);
       expect(step, `${file} ${name} ends with an actions/cache/save step`).toContain("actions/cache/save@v4");
-      expect(step, `${file} ${name} save condition`).toMatch(/if:\s*(?:\$\{\{\s*)?always\(\)\s*&&\s*env\.CARGO_TARGET_CACHE_HIT\s*!=\s*['"]true['"]/);
+      const pruneSteps = stepsWith(block, "bash .github/scripts/prune-cargo-target.sh");
+      expect(pruneSteps, `${file} ${name} has a Cargo target prune step`).toHaveLength(1);
+      const prune = pruneSteps[0]!;
+      const pruneIndex = block.indexOf(prune);
+      const saveIndex = block.indexOf(step);
+      expect(pruneIndex, `${file} ${name} prune step lives in the job`).toBeGreaterThan(-1);
+      expect(saveIndex, `${file} ${name} save step stays after the prune step`).toBeGreaterThan(pruneIndex);
+      const saveCondition = ifConditionOf(step);
+      const pruneCondition = ifConditionOf(prune);
+      expect(pruneCondition, `${file} ${name} prune and save share one condition`).toBe(saveCondition);
+      expect(saveCondition, `${file} ${name} save condition keeps always()`).toMatch(/\balways\(\)/);
+      expect(saveCondition, `${file} ${name} save condition gates on build-step success`).toMatch(/\bsteps\.[A-Za-z0-9_-]+\.outcome\s*==\s*['"]success['"]/);
+      expect(saveCondition, `${file} ${name} save condition skips exact cache hits`).toMatch(/\benv\.CARGO_TARGET_CACHE_HIT\s*!=\s*['"]true['"]/);
       expect(step, `${file} ${name} saves the exported cache key`).toContain("CARGO_TARGET_CACHE_KEY");
       expect(step, `${file} ${name} saves the bounded .cargo-target dir`).toMatch(/(?:\.cargo-target|CARGO_TARGET_DIR)/);
 

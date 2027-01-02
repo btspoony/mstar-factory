@@ -35,6 +35,7 @@ jobs:
           save-cache: false
       - run: pnpm install --frozen-lockfile
       - name: Generate NSH declarations and typecheck the workspace
+        id: build
         run: pnpm typecheck
       - name: Design contract (theme, hull tokens, DESIGN, fixture, UX contract)
         run: |
@@ -112,11 +113,11 @@ jobs:
         run: pnpm --filter @mstar-factory/node test
       - run: pnpm lint
       - name: Prune the Cargo target cache
-        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        if: always() && steps.build.outcome == 'success' && env.CARGO_TARGET_CACHE_HIT != 'true'
         run: bash .github/scripts/prune-cargo-target.sh
       - name: Save the pruned Cargo target cache
         # Pruning runs from .github/scripts/prune-cargo-target.sh above; skip saving on an exact hit.
-        if: always() && env.CARGO_TARGET_CACHE_HIT != 'true'
+        if: always() && steps.build.outcome == 'success' && env.CARGO_TARGET_CACHE_HIT != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
