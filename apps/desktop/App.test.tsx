@@ -1,3 +1,4 @@
+import type { Bounds } from "nsh";
 import { expect, open, test } from "nsh/test";
 import type { WindowState } from "nsh/test";
 import { createBus } from "../../packages/hub/src/bus.ts";
@@ -56,8 +57,14 @@ const chromeOf = (state: WindowState) => ({
   height: Math.max(0, state.bounds.size.height - state.contentBounds.size.height),
 });
 
-function isExpectedConsoleSize(state: WindowState): boolean {
+function isExpectedConsoleSize(state: WindowState, area?: Bounds | null): boolean {
   const content = state.contentBounds.size;
+  if (area) {
+    const chrome = chromeOf(state);
+    const expectedWidth = Math.min(CONSOLE_CONTENT.width, Math.max(MIN_CONTENT.width, Math.floor(area.size.width - chrome.width)));
+    const expectedHeight = Math.min(CONSOLE_CONTENT.height, Math.max(MIN_CONTENT.height, Math.floor(area.size.height - chrome.height)));
+    return content.width === expectedWidth && content.height === expectedHeight;
+  }
   if (content.width === CONSOLE_CONTENT.width && content.height === CONSOLE_CONTENT.height) return true;
   if (content.width < MIN_CONTENT.width || content.width > CONSOLE_CONTENT.width) return false;
   if (content.height < MIN_CONTENT.height || content.height > CONSOLE_CONTENT.height) return false;
@@ -578,6 +585,33 @@ test("a small display clamps the console content to the work area without going 
   expect(contentSize.height).toBeLessThan(CONSOLE_CONTENT.height);
   expect(contentSize.width).toBeGreaterThanOrEqual(MIN_CONTENT.width);
   expect(contentSize.height).toBeGreaterThanOrEqual(MIN_CONTENT.height);
+});
+
+test("isExpectedConsoleSize discriminates the clamped console frame from onboarding and oversized frames", () => {
+  const chrome = 28;
+  const stateAt = (width: number, height: number): WindowState => {
+    const bounds = { origin: { x: 0, y: 0 }, size: { width, height: height + chrome } };
+    return {
+      mode: "normal",
+      minimized: false,
+      visible: true,
+      focused: true,
+      bounds,
+      contentBounds: { origin: { x: 0, y: chrome }, size: { width, height } },
+      placement: { mode: "normal", bounds },
+      display: "0000000000000001",
+      scaleFactor: 2,
+    };
+  };
+  const smallArea = { origin: { x: 0, y: 0 }, size: { width: 1280, height: 700 } };
+  const clampState = stateAt(1280, 672);
+  const onboardingState = stateAt(800, 560);
+  const largeState = stateAt(1360, 860);
+  expect(isExpectedConsoleSize(clampState, smallArea)).toBe(true);
+  expect(isExpectedConsoleSize(onboardingState, smallArea)).toBe(false);
+  expect(isExpectedConsoleSize(onboardingState)).toBe(false);
+  expect(isExpectedConsoleSize(largeState, smallArea)).toBe(false);
+  expect(isExpectedConsoleSize(largeState)).toBe(true);
 });
 
 test("petVisible controls the production Pet window open state from the console entry", async () => {
