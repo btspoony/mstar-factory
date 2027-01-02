@@ -14,6 +14,11 @@ import {
   type WorkTemplateStorageIo,
 } from "./console-state-ports";
 import { CANONICAL_LEAF_ROLES, validateTemplateEngines } from "./work-templates";
+import {
+  DEFAULT_ASSISTANT_NAME as COPY_DEFAULT_ASSISTANT_NAME,
+  MAX_ASSISTANT_NAME_LENGTH as COPY_MAX_ASSISTANT_NAME_LENGTH,
+  normalizeAssistantName as copyNormalizeAssistantName,
+} from "./console-state-copy";
 import type { SceneDecisionIR } from "./components/scene-ir-contract";
 import {
   DEFAULT_ASSISTANT_NAME,
@@ -197,6 +202,10 @@ test("default V2 ports reflect real hub.factoryMind availability for liveConnect
 });
 
 test("assistantName normalization and atomic persistence round-trip safely", async () => {
+  expect(DEFAULT_ASSISTANT_NAME).toBe(COPY_DEFAULT_ASSISTANT_NAME);
+  expect(MAX_ASSISTANT_NAME_LENGTH).toBe(COPY_MAX_ASSISTANT_NAME_LENGTH);
+  expect(normalizeAssistantName("  星航  ")).toBe(copyNormalizeAssistantName("  星航  "));
+  expect(normalizeAssistantName("   ")).toBe(copyNormalizeAssistantName("   "));
   expect(DEFAULT_ASSISTANT_NAME).toBe("小星");
   expect(MAX_ASSISTANT_NAME_LENGTH).toBe(12);
   expect(normalizeAssistantName("  星航  ")).toBe("星航");
@@ -232,14 +241,24 @@ test("role cards, 12 canonical leaf roles, engines, and routing rows match proto
   expect(HARNESS_ENGINE_OPTIONS).toEqual(["OMP (oh-my-pi)", "Codex", "Claude Code", "DSH"]);
   expect(MODEL_OPTIONS_BY_ENGINE["Codex"]).toContain("gpt-5-codex");
   expect(TASK_ROUTING_ROWS).toEqual([
-    { task: "小修", target: "专家" },
-    { task: "标准功能", target: "研发 + 管理" },
-    { task: "大型迭代", target: "研发 + 管理" },
-    { task: "调研与审计", target: "管理" },
+    { task: "小修", target: "执行席位" },
+    { task: "标准功能", target: "项目经理 + 验证管家" },
+    { task: "大型迭代", target: "项目经理 + 验证管家" },
+    { task: "调研与审计", target: "验证管家" },
   ]);
 
   const cards = defaultRoleCards();
   expect(cards.map((c) => c.id)).toEqual(["foreman", "pm", "mgr", "drt"]);
+  expect(cards.map((c) => c.title)).toEqual([
+    "Foreman（工头 · 全局调度）",
+    "项目经理（pm · 交付主线）",
+    "验证管家（mgr · 验证与巡检）",
+    "执行席位（drt · 专项直达与角色覆写）",
+  ]);
+  const cardTitles = cards.map((c) => c.title).join("\n");
+  for (const banned of ["工厂", "总管", "研发", "管理（mgr", "专家（drt"]) {
+    expect(cardTitles).not.toContain(banned);
+  }
   expect(findForbiddenUiCopy(cards.map((c) => `${c.title} ${c.note}`).join(" "))).toEqual([]);
 
   const roles = defaultLeafRoleOverrides();
@@ -380,7 +399,10 @@ test("projectL2Cards keeps technical English reasons out of Layer 1 copy and rec
     shortLabel: "有一件事等你拿主意",
     sortAtMs: Date.parse(createdAt),
     rawReason: reason,
+    action: "确认如何处理该项目告警",
   });
+  expect(card.reversible).toBe("可随时重新查看记录并在团队终端中接管现场");
+  expect(card.reversible).not.toContain("Herdr");
   const layer1Copy = [card.title, card.shortLabel, card.badge, card.action, card.risk, ...card.options.map((o) => `${o.label} ${o.detail}`)].join("\n");
   expect(layer1Copy).toContain("确认已知悉并继续观察");
   expect(layer1Copy).toContain("暂缓并等待人工接管处理");
@@ -832,14 +854,18 @@ test("HerdrUiPort calls real herdrFocus via hub and factoryExec with honest erro
   const ports = createDefaultV3Ports({ hub: fakeHub });
   const focused = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a1" });
   expect(focused).toMatchObject({ ok: true, connected: true, persisted: true });
-  expect(focused.message).toContain("已在 Herdr 中接管");
+  expect(focused.message).toContain("接管");
+  expect(focused.message).not.toContain("Herdr");
   expect(hubCalls).toEqual(["t3a1"]);
   expect(execCalls).toEqual([]);
 
   codes.current = "HERDR_NOT_INSTALLED";
   const notInstalled = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a2" });
   expect(notInstalled).toMatchObject({ ok: false, persisted: false });
-  expect(notInstalled.message).toContain("尚未安装 Herdr");
+  expect(notInstalled.message).toContain("无法接管");
+  expect(notInstalled.message).not.toContain("Herdr");
+  expect(notInstalled.message).not.toContain("HERDR_NOT_INSTALLED");
+  expect(notInstalled.message).not.toContain("（");
 
   const execOnlyHub = hubOf({
     factoryExec: {
@@ -852,7 +878,9 @@ test("HerdrUiPort calls real herdrFocus via hub and factoryExec with honest erro
   const execPorts = createDefaultV3Ports({ hub: execOnlyHub });
   const unavailable = await execPorts.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a3" });
   expect(unavailable).toMatchObject({ ok: false, persisted: false });
-  expect(unavailable.message).toContain("Herdr 当前不可用");
+  expect(unavailable.message).toContain("无法接管");
+  expect(unavailable.message).not.toContain("Herdr");
+  expect(unavailable.message).not.toContain("HERDR_UNAVAILABLE");
   expect(execCalls).toEqual(["t3a3"]);
 
   const noAdapter = createDefaultV3Ports({
@@ -861,6 +889,7 @@ test("HerdrUiPort calls real herdrFocus via hub and factoryExec with honest erro
   const notWired = await noAdapter.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a4" });
   expect(notWired).toMatchObject({ ok: false, connected: false, persisted: false });
   expect(notWired.message).toContain("尚未接入");
+  expect(notWired.message).not.toContain("Herdr");
 });
 
 test("HcObservationUiPort maps hub and factoryExec observations and reports missing adapters", async () => {
@@ -928,7 +957,8 @@ test("HcObservationUiPort maps hub and factoryExec observations and reports miss
   expect(execList).toMatchObject({ ok: true, machines: [{ name: "mini", state: "ready" }] });
   const execDetail = await execPorts.hcObservation!.getHcTerminalDetail("t-missing");
   expect(execDetail).toMatchObject({ ok: false, createdMs: null });
-  expect(execDetail.message).toContain("WORKER_NOT_FOUND");
+  expect(execDetail.message).not.toContain("WORKER_NOT_FOUND");
+  expect(execDetail.message).not.toContain("（");
   expect((await execPorts.hcObservation!.listHerdrTemplates()).ok).toBe(false);
 
   const empty = createDefaultV3Ports();
@@ -1073,6 +1103,7 @@ test("mindcore adoptPreview is read-only and adopt writes to the target handle h
   const missingSrc = await ports.mindcore.adoptPreview!("dst", "nowhere");
   expect(missingSrc.ok).toBe(false);
   expect(missingSrc.preview === undefined).toBe(true);
+  expect(missingSrc.message).not.toContain("工厂");
 
   expect(await ports.mindcore.adopt!("dst", "mind-src", { recordId: "r1" })).toMatchObject({
     ok: true,
@@ -1270,12 +1301,24 @@ test("formatDispatchReceipt distinguishes verified delivery, admission, intercep
 
   const admitted = formatDispatchReceipt({ status: "admitted" });
   expect(admitted.kind).toBe("pending");
+  expect(admitted.text).toContain("已提交给小星");
   expect(admitted.text).toContain("不代表已送达");
 
+  const admittedNamed = formatDispatchReceipt({ status: "admitted" }, false, "星仔");
+  expect(admittedNamed.kind).toBe("pending");
+  expect(admittedNamed.text).toContain("已提交给星仔");
+
   expect(formatDispatchReceipt({ status: "refused", reason: "latched" }).kind).toBe("blocked");
-  expect(formatDispatchReceipt({ ok: false, code: "TAKING_OVER" })).toMatchObject({ kind: "blocked" });
+  const takingOver = formatDispatchReceipt({ ok: false, code: "TAKING_OVER" }, false);
+  expect(takingOver).toMatchObject({ kind: "blocked", code: "TAKING_OVER" });
+  expect(takingOver.text).not.toContain("TAKING_OVER");
+  expect(takingOver.text).not.toContain("（");
   expect(formatDispatchReceipt({ ok: false, code: "UNADOPTED_EXTERNAL" })).toMatchObject({ kind: "blocked" });
-  expect(formatDispatchReceipt({ ok: false, code: "IO_FAILED" }).kind).toBe("failed");
+  const ioFailed = formatDispatchReceipt({ ok: false, code: "IO_FAILED" }, false);
+  expect(ioFailed.kind).toBe("failed");
+  expect(ioFailed.code).toBe("IO_FAILED");
+  expect(ioFailed.text).not.toContain("IO_FAILED");
+  expect(ioFailed.text).not.toContain("（IO_FAILED）");
 
   const launchedOnly = formatDispatchReceipt({ ok: true, dispatched: true, workerAddress: "local/hc-1" });
   expect(launchedOnly.kind).toBe("pending");

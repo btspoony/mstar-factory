@@ -4,6 +4,18 @@ import type { SceneExchangeKind } from "./components/scene-ir-contract";
 
 export type DetailMode = boolean;
 
+export const DEFAULT_ASSISTANT_NAME = "小星";
+export const MAX_ASSISTANT_NAME_LENGTH = 12;
+
+/** Trims input, rejects empty strings, and clamps to `MAX_ASSISTANT_NAME_LENGTH`. */
+export function normalizeAssistantName(raw: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const clamped = trimmed.slice(0, MAX_ASSISTANT_NAME_LENGTH).trim();
+  return clamped.length === 0 ? null : clamped;
+}
+
 const NAV_LABELS: Readonly<Record<ConsoleViewId, string>> = {
   canvas: "全局画布",
   repos: "项目与仓库",
@@ -24,13 +36,13 @@ export function bossRoleLabel(rawRole: string, detailMode: boolean): string {
   switch (rawRole.trim().toLowerCase()) {
     case "foreman":
     case "orche":
-      return "总管";
+      return "工头";
     case "pm":
-      return "开发";
+      return "项目经理";
     case "mgr":
-      return "核验";
+      return "验证管家";
     case "drt":
-      return "专项";
+      return "执行席位";
     default:
       return rawRole;
   }

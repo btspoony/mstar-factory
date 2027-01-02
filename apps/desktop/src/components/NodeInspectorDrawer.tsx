@@ -16,6 +16,7 @@ import { L2DecisionCard } from "./L2DecisionCard";
 import { MemoryPanel, type MemoryPanelProps } from "./MemoryPanel";
 import { DecorativeGlyph } from "./ui-primitives";
 import {
+  DEFAULT_ASSISTANT_NAME,
   bossRoleLabel,
   bossStatusLabel,
   exchangeCategoryLabel,
@@ -111,7 +112,7 @@ const EXCHANGE_FILTER_SLUG: Readonly<Record<ExchangeCategoryFilter, string>> = {
 
 const PROTOCOL_LABEL: Readonly<Record<SceneExchangeProtocol, string>> = {
   hc_envelope: "hc 抓包",
-  chief_route: "小星派活",
+  chief_route: "派活",
   steer: "补充指示",
   outbox: "经手入库",
   hc_doc: "hc 文档",
@@ -193,6 +194,7 @@ interface NodeInspectorDrawerProps {
     action: "promote" | "drop",
   ) => void;
   readonly onAbsorbAll: (factoryId: string) => void;
+  readonly assistantName?: string;
   readonly detailMode?: boolean;
   readonly takingOver?: boolean;
   readonly onHandBack?: (node: CanvasNodeItem) => void;
@@ -400,6 +402,10 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
   const expandedNodeId = signal<string | null>(null);
   const closedInDetailNodeId = signal<string | null>(null);
   const detailMode = () => props.detailMode === true;
+  const assistantName = () =>
+    props.assistantName ?? props.memoryPanelProps?.assistantName ?? DEFAULT_ASSISTANT_NAME;
+  const protocolLabel = (protocol: SceneExchangeProtocol): string =>
+    protocol === "chief_route" ? `${assistantName()}派活` : (PROTOCOL_LABEL[protocol] ?? protocol);
   const isTechExpanded = (nodeId: string) =>
     closedInDetailNodeId() !== nodeId && (detailMode() || expandedNodeId() === nodeId);
   const isTakingOverNode = (node: CanvasNodeItem) =>
@@ -744,7 +750,11 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
       } else if (typeof upsert === "function" && hub !== null) {
         const result = await upsert.call(hub, request);
         if (!result.ok) {
-          identityNotice.set(`身份保存失败（${result.code}），请稍后重试。`);
+          identityNotice.set(
+            detailMode()
+              ? `身份保存失败（${result.code}），请稍后重试。`
+              : "身份保存失败，请稍后重试。",
+          );
           return;
         }
       }
@@ -784,7 +794,11 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
       } else if (typeof adoptFn === "function" && hub !== null) {
         const result = await adoptFn.call(hub, request);
         if (!result.ok) {
-          identityNotice.set(`认领未完成（${result.code}），请稍后重试。`);
+          identityNotice.set(
+            detailMode()
+              ? `认领未完成（${result.code}），请稍后重试。`
+              : "认领未完成，请稍后重试。",
+          );
           return;
         }
       }
@@ -878,7 +892,11 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
       } else if (result.ok) {
         steerNotice.set("补充指示未发送，团队当前未接收。");
       } else {
-        steerNotice.set(`补充指示发送失败（${result.code}），请稍后重试。`);
+        steerNotice.set(
+          detailMode()
+            ? `补充指示发送失败（${result.code}），请稍后重试。`
+            : "补充指示发送失败，请稍后重试。",
+        );
       }
     } catch {
       steerNotice.set("补充指示发送失败，请稍后重试。");
@@ -1368,7 +1386,9 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               你正在亲自处理，自动推进已暂停
             </Text>
             <Text testID="taking-over-code" class="text-(length:--text-label) text-ink-dim">
-              处于 TAKING_OVER 状态，自动派活已暂缓，写入 0 次。
+              {detailMode()
+                ? "处于 TAKING_OVER 状态，自动派活已暂缓，写入 0 次。"
+                : "自动派活已暂缓，不会写入内容。"}
             </Text>
             <Button
               testID="taking-over-hand-back"
@@ -1394,7 +1414,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               默认只读 · 尚未认领
             </Text>
             <Text class="text-(length:--text-label) text-ink-dim">
-              {`外部手动开启的终端禁止盲写。认领后允许小星直接向 @${bareAlias(props.actor.alias ?? "") || props.actor.id} 派活。`}
+              {`外部手动开启的终端禁止盲写。认领后允许${assistantName()}直接向 @${bareAlias(props.actor.alias ?? "") || props.actor.id} 派活。`}
             </Text>
             <Button
               testID="adopt-external-btn"
@@ -2029,7 +2049,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                   </Text>
                   <View class="flex-row items-center justify-between gap-2">
                     <Text class="text-(length:--text-label) text-ink-faint">
-                      {`${PROTOCOL_LABEL[record.protocol] ?? record.protocol} · 零 LLM 采集`}
+                      {`${protocolLabel(record.protocol)} · 零 LLM 采集`}
                     </Text>
                     <Button
                       testID={`exchange-toggle-${domId}`}
@@ -2248,6 +2268,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             <Scroll testID="inspector-scroll-memory" class="flex-1" contentClass="p-3 pb-6">
               <MemoryPanel
                 {...props.memoryPanelProps}
+                assistantName={assistantName()}
                 inDrawer={true}
                 detailMode={detailMode()}
                 mindcoreLiveConnected={props.mind?.liveConnected}

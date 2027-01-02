@@ -89,7 +89,7 @@ export function ListFallbackView(props: ListFallbackViewProps) {
   const nodeTitle = (node: CanvasNodeItem) =>
     detailMode() ? formatNodeHeading(node.title, node.addr) : node.title;
   const nodeRole = (node: CanvasNodeItem) =>
-    node.kind === "orche" ? "总管" : bossRoleLabel(node.roleLabel, detailMode());
+    node.kind === "orche" ? "工头" : bossRoleLabel(node.roleLabel, detailMode());
 
   const actionButtons = (row: ListRowModel, narrow: boolean) => {
     const buttonClass = narrow ? NARROW_ROW_BUTTON : ROW_BUTTON;

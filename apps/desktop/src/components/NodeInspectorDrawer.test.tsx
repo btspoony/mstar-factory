@@ -285,8 +285,14 @@ test("0.5.0 brief shows currentStep, steer send/failure notices and Layer 1 rate
   await app.press("id:harness-toggle-steer-fail");
   await app.paste("id:steer-input", { text: "再试一次" });
   await app.press("id:steer-send");
-  await app.waitUntil(() => app.texts("id:steer-notice").join(" ").includes("补充指示发送失败（TIMEOUT）"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:steer-notice").join(" ").includes("补充指示发送失败，请稍后重试。"), { timeout: 10000 });
+  expect(app.texts("id:steer-notice").join(" ")).not.toContain("TIMEOUT");
   expect(app.value("id:steer-input")).toBe("再试一次");
+  await app.press("id:harness-toggle-detail");
+  await app.press("id:steer-send");
+  await app.waitUntil(() => app.texts("id:steer-notice").join(" ").includes("补充指示发送失败（TIMEOUT），请稍后重试。"), { timeout: 5000 });
+  expect(app.texts("id:steer-notice").join(" ")).toContain("TIMEOUT");
+  await app.press("id:harness-toggle-detail");
   await app.press("id:harness-toggle-steer-fail");
 
   await app.press("id:harness-inject-refusal");
@@ -693,7 +699,13 @@ test("TAKING_OVER notice from actor state hands back, and default hc label sync 
   await openTechDetails(app);
   await app.press("id:harness-actor-state-takeover");
   await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
-  expect(app.texts("id:taking-over-banner").join("\n")).toContain("TAKING_OVER");
+  const bannerL1 = app.texts("id:taking-over-banner").join("\n");
+  expect(bannerL1).toContain("自动派活已暂缓，不会写入内容。");
+  expect(bannerL1).not.toContain("TAKING_OVER");
+  await app.press("id:harness-toggle-detail");
+  await app.waitUntil(() => app.texts("id:taking-over-banner").join("\n").includes("TAKING_OVER"), { timeout: 5000 });
+  expect(app.texts("id:taking-over-banner").join("\n")).toContain("处于 TAKING_OVER 状态，自动派活已暂缓，写入 0 次。");
+  await app.press("id:harness-toggle-detail");
   expect(app.texts("id:taking-over-hand-back")).toContain("交还给团队");
 
   await app.press("id:taking-over-hand-back");
@@ -714,6 +726,63 @@ test("TAKING_OVER notice from actor state hands back, and default hc label sync 
   await app.press("id:brief-open-subcanvas");
   await app.waitUntil(() => app.texts("id:probe-event").join("").includes("event:subcanvas:mstar-factory:t3a1"), { timeout: 10000 });
   expectCleanCopy(app.texts());
+});
+
+test("assistantName drives chief_route label and external claim hint while default stays 小星", async () => {
+  const app = await ready();
+  await app.press("id:harness-open-node-collab");
+  await app.waitUntil(() => app.shows("id:inspector-collab-scroll"), { timeout: 10000 });
+  expect(app.texts().join("\n")).toContain("小星派活");
+
+  await app.press("id:harness-actor-readonly");
+  await app.waitUntil(() => app.shows("id:adopt-external-btn"), { timeout: 10000 });
+  expect(app.texts("id:adopt-external-section").join("\n")).toContain("认领后允许小星直接向 @ext-runner 派活。");
+
+  await app.press("id:harness-open-node-collab");
+  await app.waitUntil(() => app.shows("id:inspector-collab-scroll"), { timeout: 10000 });
+  await app.press("id:harness-assistant-xingzai");
+  await app.waitUntil(() => app.texts().join("\n").includes("星仔派活"), { timeout: 5000 });
+  const collabCopy = app.texts().join("\n");
+  expect(collabCopy).toContain("星仔派活");
+  expect(collabCopy).not.toContain("小星派活");
+
+  await app.press("id:harness-actor-readonly");
+  await app.waitUntil(() => app.shows("id:adopt-external-btn"), { timeout: 10000 });
+  const claimCopy = app.texts("id:adopt-external-section").join("\n");
+  expect(claimCopy).toContain("认领后允许星仔直接向 @ext-runner 派活。");
+  expect(claimCopy).not.toContain("小星");
+});
+
+test("identity and adopt failures hide raw codes in L1 and keep them in L2", async () => {
+  const app = await ready();
+  await openTechDetails(app);
+  await app.press("id:harness-toggle-identity-cb");
+  await app.press("id:harness-toggle-identity-fail");
+  await app.clear("id:identity-alias-input");
+  await app.paste("id:identity-alias-input", { text: "fail-lead" });
+  await app.press("id:identity-save");
+  await app.waitUntil(() => app.texts("id:identity-save-notice").join("").includes("身份保存失败"), { timeout: 10000 });
+  expect(app.texts("id:identity-save-notice").join("")).toBe("身份保存失败，请稍后重试。");
+  await app.press("id:harness-toggle-detail");
+  await app.press("id:identity-save");
+  await app.waitUntil(() => app.texts("id:identity-save-notice").join("").includes("IO_FAILED"), { timeout: 5000 });
+  expect(app.texts("id:identity-save-notice").join("")).toBe("身份保存失败（IO_FAILED），请稍后重试。");
+  await app.press("id:harness-toggle-detail");
+  await app.press("id:harness-toggle-identity-fail");
+
+  await app.press("id:harness-actor-readonly");
+  await app.waitUntil(() => app.shows("id:adopt-external-btn"), { timeout: 10000 });
+  await openTechDetails(app);
+  await app.press("id:harness-toggle-adopt-fail");
+  await app.press("id:adopt-external-btn");
+  await app.waitUntil(() => app.texts("id:identity-save-notice").join("").includes("认领未完成"), { timeout: 10000 });
+  expect(app.texts("id:identity-save-notice").join("")).toBe("认领未完成，请稍后重试。");
+  await app.press("id:harness-toggle-detail");
+  await app.press("id:adopt-external-btn");
+  await app.waitUntil(() => app.texts("id:identity-save-notice").join("").includes("WORKER_NOT_FOUND"), { timeout: 5000 });
+  expect(app.texts("id:identity-save-notice").join("")).toBe("认领未完成（WORKER_NOT_FOUND），请稍后重试。");
+  await app.press("id:harness-toggle-detail");
+  await app.press("id:harness-toggle-adopt-fail");
 });
 
 test("controlled hc label sync prefers host prop over local shadow and reports toggles", async () => {

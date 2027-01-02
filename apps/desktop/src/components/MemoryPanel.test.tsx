@@ -71,8 +71,8 @@ test("syncKeptMemoryItem adopts a matching record or entry into the target facto
 test("syncKeptMemoryItem surfaces honest empty, missing-port, and failure results without fake adopt", async () => {
   let previewCount = 0;
   let adoptCount = 0;
-  const previewFailureMessage = "源工厂项目偏好接口缺少读取能力，无法预览可同步经验。";
-  const adoptFailureMessage = "同步经验到当前项目失败（IO_FAILED），本次未写入。";
+  const previewFailureMessage = "源项目偏好接口缺少读取能力，无法预览可同步经验。";
+  const adoptFailureMessage = "同步经验到当前项目失败，本次未写入。";
   const preview = (records: readonly { id: string; kind: "record" | "entry"; text: string }[] = [{ id: "rec-1", kind: "record", text: "另一条不相关经验" }]) => ({
     ok: true as const, connected: true, persisted: false, message: "ok",
     preview: { sourceMindId: "mind:src", records },
@@ -123,7 +123,7 @@ test("MemoryPanel full-page and drawer variants render empty states and drawer o
   await app.waitUntil(() => app.shows("id:memory-module-view") && app.shows("id:memory-panel"), { timeout: 10000 });
   expect(app.shows("id:memory-page-title")).toBe(true);
   expect(app.texts("id:memory-page-title").join("\n")).toContain("记忆与经验");
-  expect(app.texts("id:memory-page-subtitle").join("\n")).toContain("偏好");
+  expect(app.texts("id:memory-page-subtitle").join("\n")).toContain("管理小星在每个项目中记住的偏好。");
   expect(app.shows("id:memory-search-input")).toBe(true);
   expect(app.shows("id:memory-filter-all")).toBe(true);
   expect(app.shows("id:memory-scope-all")).toBe(true);
@@ -157,6 +157,33 @@ test("MemoryPanel full-page and drawer variants render empty states and drawer o
   await app.press("id:inspector-close");
   await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
   expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+});
+
+test("MemoryPanel subtitle follows the renamed assistant persona", async () => {
+  const app = await open(ENTRY, WIDE);
+  await app.waitUntil(() => app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard"), { timeout: 15000 });
+
+  await app.press("id:rail-item-memory");
+  await app.waitUntil(() => app.shows("id:memory-page-subtitle"), { timeout: 10000 });
+  expect(app.texts("id:memory-page-subtitle").join("\n")).toBe("管理小星在每个项目中记住的偏好。");
+
+  await app.press("id:rail-item-canvas");
+  await app.waitUntil(() => app.shows("id:hub-assistant-panel"), { timeout: 10000 });
+  await app.press("id:assistant-rename-trigger");
+  await app.waitUntil(() => app.shows("id:assistant-rename-input"), { timeout: 10000 });
+  await app.clear("id:assistant-rename-input");
+  await app.paste("id:assistant-rename-input", { text: "星仔" });
+  await app.press("id:assistant-rename-save");
+  await app.waitUntil(() => app.accessibility("id:toggle-hub-btn")?.label === "收起 星仔", { timeout: 10000 });
+
+  await app.press("id:rail-item-memory");
+  await app.waitUntil(() => app.shows("id:memory-page-subtitle"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:memory-page-subtitle").join("\n").includes("管理星仔在每个项目中记住的偏好。"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:memory-page-subtitle").join("\n")).toBe("管理星仔在每个项目中记住的偏好。");
+  expect(app.texts("id:memory-page-subtitle").join("\n")).not.toContain("小星");
 });
 
 test("MemoryPanel drawer remember/ignore and keep-all share live state with full-page module", async () => {

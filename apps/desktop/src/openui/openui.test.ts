@@ -192,8 +192,8 @@ test("S6 plain-QA suppression returns plain_text without spawning CanvasBoard", 
 test("streaming 20/40/60/80/100% chunks and malformed trailing line never throw", () => {
   const full = [
     "```openui",
-    'root = CanvasBoard("跨工厂总览", [',
-    '  MetricStrip([{ label: "工厂", value: "live", queryRef: "factory.live" }]),',
+    'root = CanvasBoard("跨项目总览", [',
+    '  MetricStrip([{ label: "实时项目", value: "live", queryRef: "factory.live" }]),',
     '  SplitGrid([',
     '    FactoryLiveCard("f-alpha", null, "Alpha", "实时", "orche.live?factoryId=f-alpha"),',
     '    MindCandidateCard("f-alpha", "Mindcore", "mind.candidates?factoryId=f-alpha")',
@@ -216,7 +216,7 @@ test("streaming 20/40/60/80/100% chunks and malformed trailing line never throw"
   }
   expect(lastOutcome.kind).toBe("board");
   if (lastOutcome.kind === "board") {
-    expect(lastOutcome.title).toBe("跨工厂总览");
+    expect(lastOutcome.title).toBe("跨项目总览");
     expect(lastOutcome.liveRefs.length).toBe(3);
   }
 
@@ -456,6 +456,16 @@ test("prompt thinking guard enforces F4 baseline and exposes 6 smoke scenarios",
   expect(OPENUI_SMOKE_SCENARIOS.length).toBe(6);
   expect(OPENUI_SMOKE_SCENARIOS.find((s) => s.id === "S6")?.expectBoard).toBe(false);
   expect(OPENUI_SYSTEM_PREFIX.includes("root = CanvasBoard(")).toBe(true);
+  expect(OPENUI_SYSTEM_PREFIX).toContain('CanvasBoard("跨项目阻塞总览"');
+  expect(OPENUI_SYSTEM_PREFIX).toContain('label: "实时项目"');
+  expect(OPENUI_SYSTEM_PREFIX).not.toContain("跨工厂");
+  expect(OPENUI_SYSTEM_PREFIX).not.toContain("实时工厂");
+  expect(OPENUI_SMOKE_SCENARIOS.find((s) => s.id === "S1")?.prompt).toBe(
+    "给我一个跨项目阻塞总览，标出运行中与待拍板数量并附快捷视图入口。",
+  );
+  expect(OPENUI_SMOKE_SCENARIOS.find((s) => s.id === "S4")?.prompt).toBe(
+    "展示当前项目 Mindcore 的待归并候选冲突，并附上检查入口。",
+  );
   expect(hasForbiddenUiText(OPENUI_SYSTEM_PREFIX)).toBe(false);
 });
 

@@ -111,13 +111,19 @@ test("renders 4 operable role cards, catalog engines, policy banner, routing car
   expect(texts).not.toContain("工作安排模板");
   expect(texts).not.toContain("Foreman (orche)");
   for (const text of [
-    "工头", "项目经理", "验证管家", "执行席位",
-    "总管", "开发", "核验", "专项", "与默认推荐一致",
+    "工头", "项目经理", "验证管家", "执行席位", "与默认推荐一致",
     "会话保持、中断恢复等底层安排由团队自动处理，无需你手动操心。",
     "小修", "标准功能", "调研与审计",
     "OMP (oh-my-pi)", "Codex", "Claude Code", "DSH", "OpenCode", "Pi",
   ]) expect(texts).toContain(text);
-  expect(app.texts("id:templates-routing-card").join("\n")).toContain("专家");
+  const routingText = app.texts("id:templates-routing-card").join("\n");
+  for (const target of ["执行席位", "项目经理 + 验证管家", "验证管家"]) {
+    expect(routingText).toContain(target);
+  }
+  for (const legacyRole of ["总管", "开发", "核验", "专项", "研发", "管理", "专家"]) {
+    expect(texts).not.toContain(legacyRole);
+  }
+  expect(texts.join("\n")).not.toContain("工厂");
   expect(texts.filter((text) => text === "默认按推荐方式安排，无需手动调整。").length).toBe(1);
   expect(texts.join("\n")).not.toContain("不再提供假开关");
   expect(app.enabled("id:templates-save-btn")).toBe(false);

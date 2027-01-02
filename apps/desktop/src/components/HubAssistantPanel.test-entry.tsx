@@ -172,6 +172,9 @@ const assistantName = signal(DEFAULT_ASSISTANT_NAME);
 const l1Messages = signal<readonly HubAssistantL1Item[]>(L1_MESSAGES);
 const l2Cards = signal<readonly (L2DecisionCardItem & { readonly at?: string })[]>(INITIAL_L2_CARDS);
 const userMessages = signal<readonly HubAssistantUserItem[]>(INITIAL_USER_MESSAGES);
+const highlightedL2Id = signal<string | null>("card-ci");
+const highlightSeq = signal(0);
+const panelMounted = signal(true);
 const draft = signal("");
 const contextOpen = signal(false);
 const lastJump = signal("none");
@@ -281,6 +284,12 @@ mount(() => (
           <Text class="text-(length:--text-label) text-ink">r3</Text>
         </Button>
         <Button
+          testID="probe-route-taking-over"
+          onPress={() => routeNotice.set({ kind: "taking_over", alias: "ops-lead", actorId: "t2fb", seq: 3 })}
+        >
+          <Text class="text-(length:--text-label) text-ink">r3b</Text>
+        </Button>
+        <Button
           testID="probe-route-unknown"
           onPress={() => routeNotice.set({ kind: "unknown", alias: "ghost-x", seq: 4 })}
         >
@@ -306,6 +315,58 @@ mount(() => (
           }
         >
           <Text class="text-(length:--text-label) text-ink">r6</Text>
+        </Button>
+        <Button
+          testID="probe-empty-timeline"
+          onPress={() => {
+            l1Messages.set([]);
+            l2Cards.set([]);
+            userMessages.set([]);
+          }}
+        >
+          <Text class="text-(length:--text-label) text-ink">empty-timeline</Text>
+        </Button>
+        <Button
+          testID="probe-long-l2"
+          onPress={() => {
+            const baseMs = Date.parse("2026-12-26T14:40:00.000Z");
+            l1Messages.set([]);
+            l2Cards.set([
+              {
+                ...INITIAL_L2_CARDS[0]!,
+                id: "card-long-bottom",
+                at: "14:59",
+                sortAtMs: baseMs + 100_000,
+                title: "长对话底部拍板卡片",
+              },
+            ]);
+            userMessages.set(
+              Array.from({ length: 24 }, (_, index) => ({
+                id: `long-user-${index + 1}`,
+                at: "14:40",
+                sortAtMs: baseMs + index * 1_000,
+                text: `长对话历史消息 ${index + 1}`,
+                factoryId: "mstar-factory",
+                sender: "user",
+              })),
+            );
+            highlightedL2Id.set(null);
+          }}
+        >
+          <Text class="text-(length:--text-label) text-ink">long-l2</Text>
+        </Button>
+        <Button
+          testID="probe-jump-l2"
+          onPress={() => {
+            highlightedL2Id.set("card-long-bottom");
+            highlightSeq.set(highlightSeq() + 1);
+            panelMounted.set(true);
+          }}
+        >
+          <Text class="text-(length:--text-label) text-ink">jump-l2</Text>
+        </Button>
+        <Button testID="probe-close-panel" onPress={() => panelMounted.set(false)}>
+          <Text class="text-(length:--text-label) text-ink">close-panel</Text>
         </Button>
         <Button testID="probe-settings-toggle" onPress={() => settingsOpen.set(!settingsOpen())}>
           <Text class="text-(length:--text-label) text-ink">set</Text>
@@ -350,7 +411,7 @@ mount(() => (
             hcLabelSyncCalls.set(String(enabled));
           }}
         />
-      ) : (
+      ) : panelMounted() ? (
       <HubAssistantPanel
         assistantName={assistantName()}
         connectionState={connectionState()}
@@ -363,7 +424,8 @@ mount(() => (
         detailMode={detailMode()}
         focusComposerSeq={focusComposerSeq()}
         hint={{ kind: "ok", icon: "✓", text: "看板已同步" }}
-        highlightedL2Id="card-ci"
+        highlightedL2Id={highlightedL2Id()}
+        highlightSeq={highlightSeq()}
         quickChips={["汇报待归并候选"]}
         aliasCandidates={ALIAS_CANDIDATES}
         routeNotice={routeNotice() ?? undefined}
@@ -421,7 +483,7 @@ mount(() => (
         }}
         onQuickChip={(chip) => draft.set(chip)}
       />
-      )}
+      ) : null}
 
       <ContextHandoffModal
         open={contextOpen()}

@@ -689,10 +689,10 @@ const QUICK_CHIPS = [
   "列出待拍板事项",
 ] as const;
 
-function refusalText(code: string): string {
+function refusalText(code: string, detailMode: boolean): string {
   switch (code) {
     case "busy":
-      return "工厂正在处理上一条消息，请稍后再试";
+      return "项目正在处理上一条消息，请稍后再试";
     case "unmeasurable":
       return "内容无法读取，请重新输入";
     case "over-bound":
@@ -704,7 +704,7 @@ function refusalText(code: string): string {
     case "hub-stopping":
       return "正在停止当前任务，请稍后再试";
     default:
-      return code;
+      return detailMode ? `暂时无法发送（${code}），请稍后再试` : "暂时无法发送，请稍后再试";
   }
 }
 
@@ -782,6 +782,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const sceneDecisionArchive = new Map<string, SceneDecisionIR>();
   const dispatchReceipt = signal<DispatchReceiptView | null>(null);
   const highlightedL2Id = signal<string | null>(null);
+  const highlightSeq = signal(0);
   const pinnedSurfaces = signal<readonly OpenUISurfaceItem[]>([]);
   const dismissedSurfaceIds = signal<readonly string[]>([]);
   const openuiDecisionSelections = signal<Readonly<Record<string, string | null>>>({});
@@ -2362,6 +2363,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const target =
       cardId ?? pendingL2Cards()[0]?.id ?? null;
     highlightedL2Id.set(target);
+    highlightSeq.set(highlightSeq() + 1);
     hubOpen.set(true);
   };
 
@@ -2485,7 +2487,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (kind === "unadopted") message = `@${alias} 尚未认领，只读保护已拦截。`;
     else if (kind === "taking_over") message = `@${alias} 正在被接管，已暂缓发送。`;
     else if (kind === "ambiguous") message = `@${alias} 存在多个匹配目标，未发送。`;
-    else if (kind === "send_failed") message = `@${alias} 投递未完成（${code}），请稍后重试。`;
+    else if (kind === "send_failed")
+      message = detailMode()
+        ? `@${alias} 投递未完成（${code}），请稍后重试。`
+        : `@${alias} 投递未完成，请稍后重试。`;
     else message = `未找到 @${alias}，未发送。`;
     composerStatus.set(message);
     dispatchReceipt.set({
@@ -2766,13 +2771,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           id: `local-assistant-${localMsgSeq}`,
           at: formatClockTime(nowMs),
           sortAtMs: nowMs,
-          text: "请先创建一个工厂后，再下达指令。",
+          text: "请先创建一个项目后，再下达指令。",
           factoryId: null,
           sender: "assistant",
         },
       ]);
       hubDraft.set("");
-      composerStatus.set("尚未创建工厂，消息仅保留在当前会话");
+      composerStatus.set("尚未创建项目，消息仅保留在当前会话");
       return;
     }
 
@@ -2790,14 +2795,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       try {
         const admission = await sendChief(text);
         if (disposed || props.hub !== hub) return;
-        dispatchReceipt.set(formatDispatchReceipt(admission));
+        dispatchReceipt.set(formatDispatchReceipt(admission, undefined, assistantName()));
         if (admission.status === "admitted" || admission.status === "duplicate") {
           hubDraft.set("");
           composerStatus.set(`已提交给${assistantName()}`);
         } else {
           untracked(() => chiefTurnInFlight.set(false));
           composerStatus.set(
-            refusalText(admission.status === "busy" ? "busy" : admission.reason),
+            refusalText(admission.status === "busy" ? "busy" : admission.reason, detailMode()),
           );
         }
         await loadSnapshot(hub, isDisposed);
@@ -2805,7 +2810,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         if (disposed || props.hub !== hub) return;
         untracked(() => chiefTurnInFlight.set(false));
         composerStatus.set("发送未完成，请稍后重试");
-        dispatchReceipt.set(formatDispatchReceipt({ status: "failed" }));
+        dispatchReceipt.set(formatDispatchReceipt({ status: "failed" }, undefined, assistantName()));
       }
       return;
     }
@@ -2838,14 +2843,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       if (disposed || props.hub !== hub) {
         return;
       }
-      dispatchReceipt.set(formatDispatchReceipt(admission));
+      dispatchReceipt.set(formatDispatchReceipt(admission, undefined, assistantName()));
       if (admission.status === "admitted" || admission.status === "duplicate") {
         hubDraft.set("");
         composerStatus.set(`已提交给${assistantName()}`);
       } else {
         clearWorking();
         composerStatus.set(
-          refusalText(admission.status === "busy" ? "busy" : admission.reason),
+          refusalText(admission.status === "busy" ? "busy" : admission.reason, detailMode()),
         );
       }
       await loadSnapshot(hub, isDisposed);
@@ -2854,7 +2859,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       clearWorking();
       if (props.hub !== hub) return;
       composerStatus.set("发送未完成，请稍后重试");
-      dispatchReceipt.set(formatDispatchReceipt({ status: "failed" }));
+      dispatchReceipt.set(formatDispatchReceipt({ status: "failed" }, undefined, assistantName()));
     }
   };
 
@@ -2902,7 +2907,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           composerStatus.set(`已提交给${assistantName()}`);
         } else {
           composerStatus.set(
-            refusalText(admission.status === "busy" ? "busy" : admission.reason),
+            refusalText(admission.status === "busy" ? "busy" : admission.reason, detailMode()),
           );
         }
       } else if (last.targetFactoryId !== null) {
@@ -2914,7 +2919,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           composerStatus.set(`已提交给${assistantName()}`);
         } else {
           composerStatus.set(
-            refusalText(admission.status === "busy" ? "busy" : admission.reason),
+            refusalText(admission.status === "busy" ? "busy" : admission.reason, detailMode()),
           );
         }
       }
@@ -3621,7 +3626,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           })
           .catch(() => {
             if (disposed || props.hub !== hub) return;
-            composerStatus.set("聚焦 Herdr 失败，请稍后重试。");
+            composerStatus.set("聚焦终端失败，请稍后重试。");
           });
         return;
       }
@@ -3634,7 +3639,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         if (factoryId !== null) {
           openInspector(factoryId, "mind");
         } else {
-          composerStatus.set("当前暂无可检查的工厂心智节点。");
+          composerStatus.set("当前暂无可检查的项目心智节点。");
         }
         return;
       }
@@ -3997,6 +4002,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       sending={isComposerBusy()}
       composerStatus={composerStatus() ?? undefined}
       highlightedL2Id={highlightedL2Id()}
+      highlightSeq={highlightSeq()}
       quickChips={QUICK_CHIPS}
       detailMode={detailMode()}
       focusComposerSeq={focusComposerSeq()}
@@ -4115,6 +4121,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       scopes,
       items: memoryItems(),
       inDrawer,
+      assistantName: assistantName(),
       actionNotice: inspectorActionNotice(),
       detailMode: detailMode(),
       ...(sceneMemory !== undefined ? { mindcoreLiveConnected: sceneMemory.liveConnected } : {}),
@@ -4232,6 +4239,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       >
         <NodeInspectorDrawer
           open={drawerMode() !== null}
+          assistantName={assistantName()}
           mode={drawerMode() === "memory" ? "mind" : inspectorMode()}
           activeTab={drawerTab()}
           pair={selectedExchangePair()}
@@ -4372,6 +4380,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           <RepoMountPanel
             hub={props.hub}
             open={true}
+            assistantName={assistantName()}
             factories={factories()}
             selectedFactoryId={selected()?.factoryId ?? factories()[0]?.id ?? null}
             orchestratorCounts={projectOrchestratorCounts(sceneIr().actors)}
@@ -4432,6 +4441,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               ir={canvasIr()}
               events={sceneEvents()}
               actions={sceneActions()}
+              assistantName={assistantName()}
               detailMode={detailMode()}
             />
           </View>
@@ -4754,10 +4764,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             <View class="flex-row flex-wrap items-center gap-2 border-b border-edge bg-surface-raised px-3 py-2">
               <Input
                 testID="new-factory-input"
-                accessibilityLabel="新工厂名称"
+                accessibilityLabel="新项目名称"
                 maxLength={80}
                 value={newName()}
-                placeholder="输入工厂名称"
+                placeholder="输入项目名称"
                 onChange={(event) => newName.set(event.value)}
                 onSubmit={() => void createNewFactory()}
                 class="min-h-8 min-w-[200px] flex-1 rounded-(--radius-sm) border border-edge-strong bg-surface px-2.5 py-1 text-(length:--text-copy) text-ink focus-visible:ring-2 focus-visible:ring-focus"
@@ -4767,7 +4777,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                   testID="factory-error"
                   class="text-(length:--text-label) text-warn"
                 >
-                  暂时无法保存工厂，请稍后重试。
+                  暂时无法保存项目，请稍后重试。
                 </Text>
               ) : null}
               <Button

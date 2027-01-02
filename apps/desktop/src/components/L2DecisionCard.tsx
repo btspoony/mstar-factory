@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { Text, View, type ViewRef } from "nsh";
 import { Button } from "nsh/base";
 import { stripMstarIntentBlock } from "../console-state-copy";
 import type { L2DecisionCardItem, L2DeliveryFeedback } from "../console-state-v3";
@@ -8,6 +8,7 @@ interface L2DecisionCardProps {
   readonly card: L2DecisionCardItem;
   readonly compact?: boolean;
   readonly highlighted?: boolean;
+  readonly cardRef?: (node: ViewRef) => void;
   readonly detailMode?: boolean;
   readonly synced?: boolean;
   readonly syncNote?: string | null;
@@ -124,6 +125,7 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
 
   return (
     <View
+      ref={(node: ViewRef) => props.cardRef?.(node)}
       testID={`l2-card-${props.card.id}`}
       class={`gap-2.5 rounded-(--radius-md) border bg-surface-raised p-3 ${cardBorderClass()} ${
         props.highlighted ? "ring-2 ring-focus" : ""

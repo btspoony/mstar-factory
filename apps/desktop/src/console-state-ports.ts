@@ -726,7 +726,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             ok: false,
             connected: true,
             persisted: false,
-            message: `目标工厂未绑定仓库，暂无法打开「${target}」的 MStar View。`,
+            message: `目标项目未绑定仓库，暂无法打开「${target}」的 MStar View。`,
           };
         }
 
@@ -974,7 +974,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             ok: false,
             machines: [],
             terminals: [],
-            message: `列出本机终端失败（${res.code}）。`,
+            message: "列出本机终端失败，请稍后重试。",
           };
         }
         const machines = res.value.machines.map((item) => ({ name: item.name, state: item.state }));
@@ -1014,7 +1014,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           return {
             ok: false,
             createdMs: null,
-            message: `读取终端 ${address} 详情失败（${res.code}）。`,
+            message: `读取终端 ${address} 详情失败，请稍后重试。`,
           };
         }
         return {
@@ -1037,7 +1037,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           return {
             ok: false,
             templates: [],
-            message: "Herdr 模板接口尚未接入。",
+            message: "终端模板接口尚未接入。",
           };
         }
         const res = await pending;
@@ -1045,20 +1045,20 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           return {
             ok: false,
             templates: [],
-            message: `读取 Herdr 模板失败（${res.code}）。`,
+            message: "读取终端模板失败，请稍后重试。",
           };
         }
         const templates = res.value.templates.map((item) => ({ name: item.name, content: item.content }));
         return {
           ok: true,
           templates,
-          message: `已获取 ${templates.length} 个 Herdr 模板。`,
+          message: `已获取 ${templates.length} 个终端模板。`,
         };
       } catch {
         return {
           ok: false,
           templates: [],
-          message: "读取 Herdr 模板时发生异常。",
+          message: "读取终端模板时发生异常。",
         };
       }
     },
@@ -1083,19 +1083,19 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             ok: false,
             connected: false,
             persisted: false,
-            message: `Herdr 接管桥接尚未接入，暂无法接管 ${request.address}。`,
+            message: `终端接管桥接尚未接入，暂无法接管 ${request.address}。`,
           };
         }
         const res = await pending;
         if (!res.ok) {
           const message =
             res.code === "HERDR_NOT_INSTALLED"
-              ? `本机尚未安装 Herdr，无法接管 ${request.address}。`
+              ? `本机尚未安装终端接管组件，无法接管 ${request.address}。`
               : res.code === "HERDR_UNAVAILABLE"
-                ? `Herdr 当前不可用，无法接管 ${request.address}。`
+                ? `终端接管暂不可用，无法接管 ${request.address}。`
                 : res.code === "TIMEOUT"
-                  ? `连接 Herdr 超时，未完成接管 ${request.address}。`
-                  : `在 Herdr 中接管 ${request.address} 失败（${res.code}）。`;
+                  ? `连接终端超时，未完成接管 ${request.address}。`
+                  : `在团队终端中接管 ${request.address} 失败，请稍后重试。`;
           return {
             ok: false,
             connected: true,
@@ -1108,21 +1108,21 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             ok: false,
             connected: true,
             persisted: false,
-            message: `Herdr 未确认接管 ${request.address}，请检查终端状态。`,
+            message: `终端未确认接管 ${request.address}，请检查终端状态。`,
           };
         }
         return {
           ok: true,
           connected: true,
           persisted: true,
-          message: `已在 Herdr 中接管 ${res.value.address || request.address}。`,
+          message: `已在团队终端中接管 ${res.value.address || request.address}。`,
         };
       } catch {
         return {
           ok: false,
           connected: true,
           persisted: false,
-          message: `在 Herdr 中接管 ${request.address} 时发生异常。`,
+          message: `在团队终端中接管 ${request.address} 时发生异常。`,
         };
       }
     },
@@ -1159,7 +1159,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
               ok: false,
               connected: true,
               persisted: false,
-              message: `实时项目偏好写入失败（${res.code}），本次操作未生效。`,
+              message: "实时项目偏好写入失败，本次操作未生效。",
               snapshot: currentClone,
             };
           }
@@ -1216,7 +1216,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
               ok: false,
               connected: true,
               persisted: false,
-              message: `实时项目偏好写入失败（${res.code}），本次操作未生效。`,
+              message: "实时项目偏好写入失败，本次操作未生效。",
               snapshot: currentClone,
             };
           }
@@ -1258,7 +1258,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           ok: false,
           connected: liveConnected,
           persisted: false,
-          message: "未找到该工厂的项目心智快照，无法处理候选。",
+          message: "未找到该项目的心智快照，无法处理候选。",
           snapshot: null,
         };
       }
@@ -1342,8 +1342,8 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
               connected: true,
               persisted: partial,
               message: partial
-                ? `已记住 ${res.promotedIds.length} 条，其余候选归并失败（${res.code}），请稍后重试。`
-                : `实时项目经验归并失败（${res.code}），本次操作未生效。`,
+                ? `已记住 ${res.promotedIds.length} 条，其余候选归并失败，请稍后重试。`
+                : "实时项目经验归并失败，本次操作未生效。",
               snapshot: nextSnapshot,
             };
           }
@@ -1415,7 +1415,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
                 ok: false,
                 connected: true,
                 persisted: false,
-                message: `实时项目偏好读取失败（${failureCode}），本次操作未生效。`,
+                message: "实时项目偏好读取失败，本次操作未生效。",
                 snapshot: currentClone,
               };
             }
@@ -1448,8 +1448,8 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
                     connected: true,
                     persisted: partial,
                     message: partial
-                      ? `已记住 ${promotedIds.length} 条，其余候选归并失败（${res.code}），请稍后重试。`
-                      : `实时项目经验归并失败（${res.code}），本次操作未生效。`,
+                      ? `已记住 ${promotedIds.length} 条，其余候选归并失败，请稍后重试。`
+                      : "实时项目经验归并失败，本次操作未生效。",
                     snapshot: applyPromoted(promotedIds),
                   };
                 }
@@ -1511,7 +1511,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
               ok: false,
               connected: true,
               persisted: false,
-              message: `实时项目经验归并失败（${res.code}），本次操作未生效。`,
+              message: "实时项目经验归并失败，本次操作未生效。",
               snapshot: currentClone,
             };
           }
@@ -1538,7 +1538,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           ok: false,
           connected: liveConnected,
           persisted: false,
-          message: "未找到该工厂的项目心智快照，无法执行批量归并。",
+          message: "未找到该项目的心智快照，无法执行批量归并。",
           snapshot: null,
         };
       }
@@ -1579,7 +1579,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           ok: false,
           connected: false,
           persisted: false,
-          message: `源工厂 ${sourceFactoryId} 的项目偏好尚未接入，无法预览可同步经验。`,
+          message: `源项目 ${sourceFactoryId} 的偏好尚未接入，无法预览可同步经验。`,
         };
       }
       try {
@@ -1591,7 +1591,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             ok: false,
             connected: true,
             persisted: false,
-            message: "源工厂项目偏好接口缺少读取能力，无法预览可同步经验。",
+            message: "源项目偏好接口缺少读取能力，无法预览可同步经验。",
           };
         }
         const [recordsRes, knowledgeRes] = await Promise.all([
@@ -1603,7 +1603,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             ok: false,
             connected: true,
             persisted: false,
-            message: `读取源工厂偏好记录失败（${recordsRes.code}）。`,
+            message: "读取源项目偏好记录失败，请稍后重试。",
           };
         }
         if (!knowledgeRes.ok) {
@@ -1611,7 +1611,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             ok: false,
             connected: true,
             persisted: false,
-            message: `读取源工厂经验条目失败（${knowledgeRes.code}）。`,
+            message: "读取源项目经验条目失败，请稍后重试。",
           };
         }
         const records = [
@@ -1630,7 +1630,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           ok: true,
           connected: true,
           persisted: false,
-          message: `已读取源工厂 ${sourceFactoryId} 的 ${records.length} 条可同步经验。`,
+          message: `已读取源项目 ${sourceFactoryId} 的 ${records.length} 条可同步经验。`,
           preview: { sourceMindId, records },
         };
       } catch {
@@ -1638,7 +1638,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           ok: false,
           connected: true,
           persisted: false,
-          message: "读取源工厂项目偏好时发生异常，无法预览可同步经验。",
+          message: "读取源项目偏好时发生异常，无法预览可同步经验。",
         };
       }
     },
@@ -1649,7 +1649,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           ok: false,
           connected: false,
           persisted: false,
-          message: `目标工厂 ${factoryId} 的项目偏好尚未接入，无法同步经验。`,
+          message: `目标项目 ${factoryId} 的偏好尚未接入，无法同步经验。`,
         };
       }
       try {
@@ -1658,7 +1658,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             ok: false,
             connected: true,
             persisted: false,
-            message: "目标工厂项目偏好接口缺少同步能力，本次未写入。",
+            message: "目标项目偏好接口缺少同步能力，本次未写入。",
           };
         }
         const res = await targetHandle.adopt({
@@ -1671,7 +1671,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             ok: false,
             connected: true,
             persisted: false,
-            message: `同步经验到当前项目失败（${res.code}），本次未写入。`,
+            message: "同步经验到当前项目失败，本次未写入。",
           };
         }
         return {

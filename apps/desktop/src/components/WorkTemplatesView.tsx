@@ -42,13 +42,6 @@ const BOSS_ROLE_NOTES: Readonly<Record<RoleCardId, string>> = {
   drt: "处理小修小补、专项评审和定向任务。",
 };
 
-const BOSS_ROLE_TITLES: Readonly<Record<RoleCardId, string>> = {
-  foreman: "工头",
-  pm: "项目经理",
-  mgr: "验证管家",
-  drt: "执行席位",
-};
-
 const ROLE_GLYPHS: Readonly<Record<RoleCardId, string>> = {
   foreman: "◎",
   pm: "▤",
@@ -151,7 +144,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
       : PROBE_ENGINE_FALLBACK;
   const advancedShown = () => advancedOverride() ?? detailMode();
   const bossTitle = (id: RoleCardId) => bossRoleLabel(id, false);
-  const roleTitle = (id: RoleCardId) => (detailMode() ? expertTitle(id) : BOSS_ROLE_TITLES[id]);
+  const roleTitle = (id: RoleCardId) => (detailMode() ? expertTitle(id) : bossTitle(id));
   const expertTitle = (id: RoleCardId) => (id === "foreman" ? "Foreman (orche)" : id);
 
   const overrideCount = () => countLeafRoleOverrides(props.snapshot.leafRoles);
@@ -216,11 +209,6 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
                 <Text class="text-(length:--text-copy) font-semibold text-ink">
                   {roleTitle(card.id)}
                 </Text>
-                {!detailMode() ? (
-                  <Text class="text-(length:--text-label) text-ink-faint">
-                    {bossTitle(card.id)}
-                  </Text>
-                ) : null}
               </View>
               <Text class="text-(length:--text-label) text-ink-faint">
                 {detailMode() ? `${bossTitle(card.id)} · ${card.note}` : BOSS_ROLE_NOTES[card.id]}
@@ -250,7 +238,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
           </Text>
           <View
             role="radiogroup"
-            accessibilityLabel={`${detailMode() ? card.title : BOSS_ROLE_TITLES[card.id]} ${engineLabel}`}
+            accessibilityLabel={`${detailMode() ? card.title : bossTitle(card.id)} ${engineLabel}`}
             class="gap-1.5"
           >
             {balancedRows(engineOptions(), 2).map((optionRow) => (

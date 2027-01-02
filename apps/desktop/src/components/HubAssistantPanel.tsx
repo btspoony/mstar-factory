@@ -142,6 +142,7 @@ export interface HubAssistantPanelProps {
   readonly sending?: boolean;
   readonly composerStatus?: string;
   readonly highlightedL2Id?: string | null;
+  readonly highlightSeq?: number;
   readonly quickChips?: readonly string[];
   readonly detailMode?: boolean;
   readonly connectionState?: "online" | "degraded" | "offline";
@@ -252,6 +253,8 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
   const mentionIndex = signal(0);
   const dismissedToken = signal<string | null>(null);
   const candidateRefs = new Map<string, ViewRef>();
+  const l2CardRefs = new Map<string, ViewRef>();
+  let lastL2Reveal: { readonly seq: number; readonly id: string | null } | null = null;
   const routePulseMotion = createMotion();
 
   const composerCursor = () => Math.min(cursorPos() ?? props.draft.length, props.draft.length);
@@ -310,6 +313,19 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
     const active = mentionItems()[activeMentionIndex()];
     if (active === undefined) return;
     candidateRefs.get(bareAliasName(active.alias))?.reveal({ vertical: "nearest", animated: false });
+  });
+
+  effect(() => {
+    const seq = props.highlightSeq ?? 0;
+    const id = props.highlightedL2Id ?? null;
+    const previous = lastL2Reveal;
+    lastL2Reveal = { seq, id };
+    if (id === null) return;
+    if (previous !== null && previous.seq === seq && previous.id === id) return;
+    l2CardRefs.get(id)?.reveal({ vertical: "nearest", animated: false });
+  });
+  effect(() => () => {
+    l2CardRefs.clear();
   });
 
   effect(() => {
@@ -406,15 +422,18 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
         case "unadopted":
           return "外部终端默认只读，禁止盲写。认领后可立即发送。";
         case "taking_over":
-          return "对方正在被接管，已暂缓发送（TAKING_OVER 保护，写入 0 次）。";
+          return detailMode()
+            ? "对方正在被接管，已暂缓发送（TAKING_OVER 保护，写入 0 次）。"
+            : "对方正在被你亲自处理，消息已暂缓。";
         case "unknown":
           return "不会猜测目标，避免误发。请从候选列表选择明确的 @别名。";
         case "ambiguous":
           return "无法确定唯一目标，不会猜测发送对象。请补充完整别名或仓库名后重试。";
         case "send_failed":
-          return notice.code !== undefined && notice.code.trim() !== ""
-            ? `目标别名已匹配，但投递未完成（${notice.code}），请稍后重试。`
-            : "目标别名已匹配，但投递未完成，请稍后重试。";
+          if (!detailMode() || notice.code === undefined || notice.code.trim() === "") {
+            return "目标别名已匹配，但投递未完成，请稍后重试。";
+          }
+          return `目标别名已匹配，但投递未完成（${notice.code}），请稍后重试。`;
       }
     };
     const suggestions = (
@@ -931,7 +950,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
           <View testID="hub-welcome-guide" class="gap-1.5 rounded-(--radius-md) bg-surface-raised p-3">
             <View class="flex-row items-center gap-2">
               <DecorativeGlyph glyph="✦" class="text-(length:--text-title) text-accent" />
-              <Text class="text-(length:--text-heading) font-semibold text-ink">你好，我是小星</Text>
+              <Text class="text-(length:--text-heading) font-semibold text-ink">你好，我是{props.assistantName}</Text>
             </View>
             <Text class="text-(length:--text-copy) text-ink-dim">
               告诉我你想做什么。我会帮你梳理第一步，有事需要你拍板时再提醒你。
@@ -948,6 +967,9 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
               return (
                 <L2DecisionCard
                   card={item.card}
+                  cardRef={(node) => {
+                    l2CardRefs.set(item.card.id, node);
+                  }}
                   detailMode={detailMode()}
                   highlighted={props.highlightedL2Id === item.card.id}
                   onSelectOption={props.onSelectL2Option}

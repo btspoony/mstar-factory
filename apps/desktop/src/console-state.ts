@@ -59,7 +59,7 @@ export function engineDispatchCapability(engineId: string | null | undefined): {
     typeof engineId === "string" && engineId.trim().length > 0 ? `「${engineId.trim()}」` : "当前引擎";
   return {
     supported: false,
-    notice: `${label}暂不支持直接派活；可在「团队分工」配置驱动引擎或 Herdr .md 模板，或切换为支持的引擎（${SUPPORTED_DIRECT_ENGINE_LIST}）。`,
+    notice: `${label}暂不支持直接派活；可在「团队分工」配置驱动引擎或终端 .md 模板，或切换为支持的引擎（${SUPPORTED_DIRECT_ENGINE_LIST}）。`,
   };
 }
 
@@ -294,7 +294,7 @@ export function factoryRefusalText(code: string): string {
     case "PATH_OUTSIDE_ANCHOR":
       return "路径不在允许的工作区内";
     case "WORKTREE_NOT_OWNED":
-      return "该工作树不属于当前工厂，操作已取消";
+      return "该工作树不属于当前项目，操作已取消";
     case "WORKTREE_EXISTS":
       return "该工作树已存在，请直接打开";
     case "WORKTREE_REMOVE_FAILED":

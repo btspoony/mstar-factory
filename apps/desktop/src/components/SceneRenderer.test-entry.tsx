@@ -211,6 +211,7 @@ const EMPTY_IR: FactorySceneIR = {
 
 const themeId = signal<SceneRendererId>("factory-soft-dashboard");
 const detailMode = signal(false);
+const assistantName = signal("小星");
 const useCustomTheme = signal(false);
 const actionLog = signal<readonly string[]>([]);
 const extraEvents = signal<readonly SceneEventIR[]>([]);
@@ -353,6 +354,9 @@ function renderHarness() {
         <Button testID="btn-detail-mode" accessibilityLabel="切换显示详情" onPress={() => detailMode.set(!detailMode())}>
           <Text class="text-(length:--text-label) text-ink">显示详情</Text>
         </Button>
+        <Button testID="btn-assistant-xingzai" onPress={() => assistantName.set("星仔")}>
+          <Text class="text-(length:--text-label) text-ink">星仔</Text>
+        </Button>
         <Button testID="btn-custom-theme" accessibilityLabel="渲染扩展主题" onPress={() => useCustomTheme.set(true)}>
           <Text class="text-(length:--text-label) text-ink">扩展主题</Text>
         </Button>
@@ -400,6 +404,7 @@ function renderHarness() {
             ir={SAMPLE_IR}
             events={allEvents()}
             actions={ACTIONS}
+            assistantName={assistantName()}
             detailMode={detailMode()}
           />
         )
@@ -413,6 +418,7 @@ function renderHarness() {
               subCanvasActorId: controlledSubActor(),
               focusAttention: controlledFocusAttention(),
             }}
+            assistantName={assistantName()}
             detailMode={detailMode()}
           />
         )}
@@ -435,6 +441,7 @@ function mountEntry(pureCapture: boolean) {
             ir={SAMPLE_IR}
             events={allEvents()}
             actions={ACTIONS}
+            assistantName={assistantName()}
             detailMode={false}
           />
         </View>

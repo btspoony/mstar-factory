@@ -1,12 +1,15 @@
 import { expect, test } from "nsh/test";
 import {
+  DEFAULT_ASSISTANT_NAME,
   HC_LABEL_SYNC_UNAVAILABLE_NOTICE,
+  MAX_ASSISTANT_NAME_LENGTH,
   attentionLocateLabel,
   bossMachineLabel,
   bossRoleLabel,
   bossStatusLabel,
   exchangeCategoryLabel,
   navTabLabel,
+  normalizeAssistantName,
   stripMstarIntentBlock,
 } from "./console-state-copy";
 import { FORBIDDEN_UI_COPY, findForbiddenUiCopy } from "./console-state-v3";
@@ -26,18 +29,35 @@ test("navTabLabel keeps module labels for all six module ids in both Layer 1 and
   }
 });
 
-test("bossRoleLabel maps factory roles and keeps unknown roles verbatim", () => {
+test("assistant persona defaults live on one zero-dependency copy source", () => {
+  expect(DEFAULT_ASSISTANT_NAME).toBe("小星");
+  expect(MAX_ASSISTANT_NAME_LENGTH).toBe(12);
+  expect(normalizeAssistantName("   ")).toBeNull();
+  expect(normalizeAssistantName("  星仔  ")).toBe("星仔");
+  expect(normalizeAssistantName("一二三四五六七八九十甲乙丙丁")).toBe("一二三四五六七八九十甲乙");
+});
+
+test("bossRoleLabel maps canonical project roles and keeps unknown roles verbatim", () => {
   for (const [role, detailMode, label] of [
-    ["foreman", false, "总管"],
-    ["orche", false, "总管"],
-    ["pm", false, "开发"],
-    ["mgr", false, "核验"],
-    ["drt", false, "专项"],
+    ["foreman", false, "工头"],
+    ["orche", false, "工头"],
+    ["pm", false, "项目经理"],
+    ["mgr", false, "验证管家"],
+    ["drt", false, "执行席位"],
     ["外部协作", false, "外部协作"],
     ["custom-lead", true, "custom-lead"],
-    ["pm", true, "开发"],
+    ["pm", true, "项目经理"],
   ] as const) {
     expect(bossRoleLabel(role, detailMode)).toBe(label);
+  }
+  for (const [role, label] of [
+    ["foreman", "工头"],
+    ["orche", "工头"],
+    ["pm", "项目经理"],
+    ["mgr", "验证管家"],
+    ["drt", "执行席位"],
+  ] as const) {
+    expect(bossRoleLabel(role, true)).toBe(label);
   }
 });
 

@@ -2000,8 +2000,8 @@ test("interactive dispatch sends the composed task after the readiness wait and 
   expect(sent).toContain("[redacted]");
   expect(sent).not.toContain("supersecretvalue123");
   expect(sent).toContain("提交规矩: 提交前先跑定向测试");
-  expect(sent).toContain("pm（研发 / session_role=pm）: claude");
-  expect(sent).toContain("mgr（管理 / session_role=mgr）: opencode");
+  expect(sent).toContain("pm（项目经理 / session_role=pm）: claude");
+  expect(sent).toContain("mgr（验证管家 / session_role=mgr）: opencode");
   expect(sent).toContain("未设置模型偏好");
   expect(sent).toContain("/opt/mind/mstar-factory-mind mcp");
   expect(sent).toContain("factory_mind_ask");
@@ -2151,7 +2151,8 @@ test("chief reports an honest dispatch failure instead of claiming the work is a
     await waitFor(() => hub.listAlarms().length === 1);
     const snapshot = await chiefConversationWith(hub, 2);
     expect(snapshot!.entries.map((entry) => entry.role)).toEqual(["human", "foreman"]);
-    expect(snapshot!.entries[1]!.text).toBe("派活失败（WORKER_NOT_FOUND），任务未送达。");
+    expect(snapshot!.entries[1]!.text).toBe("派活失败，任务未送达。");
+    expect(snapshot!.entries[1]!.text).not.toContain("WORKER_NOT_FOUND");
     expect(snapshot!.entries[1]!.text).not.toContain("已收到，正在安排");
     expect(hub.listAlarms()).toMatchObject([{ factoryId: id, reason: "WORKER_NOT_FOUND" }]);
   } finally {
@@ -4107,8 +4108,31 @@ test("hub chief answers with zero factories, dual-protocol prompt and stripped i
   const prompt = brain.prompts()[0]!;
   expect(prompt).toContain(INTENT_PROTOCOL_INSTRUCTION);
   expect(prompt).toContain(OPENUI_SYSTEM_PREFIX);
+  expect(prompt).toContain("你是小星（v0.4）");
+  expect(prompt).toContain("不隶属于任何项目");
+  expect(prompt).not.toContain("不隶属于任何工厂");
   expect(prompt).toContain("用户: 帮我看下进度");
   expect(hub.listAlarms()).toEqual([]);
+  await hub.dispose();
+});
+
+test("hub chief prompt and conversation name follow SingleProcessHubOptions.assistantName", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain({ reply: `进度一切正常。\n${intentText("reply", "main", "进度正常")}` });
+  const hub = hubOn(db, {
+    brain: brain.port,
+    chiefCwd: "/fixture/chief",
+    assistantName: () => "星仔",
+  });
+  await hub.whenReady();
+  expect((await hub.sendChiefMessage("帮我看下进度")).status).toBe("admitted");
+  const snapshot = await chiefConversationWith(hub, 2);
+  expect(snapshot).not.toBeNull();
+  expect(snapshot!.factoryName).toBe("星仔");
+  const prompt = brain.prompts()[0]!;
+  expect(prompt).toContain("你是星仔（v0.4）");
+  expect(prompt).not.toContain("你是小星");
+  expect(prompt).toContain("不隶属于任何项目");
   await hub.dispose();
 });
 
@@ -4450,6 +4474,36 @@ test("dispatchIntent prefers the single factory-bound repo over unbound mounts a
   expect(unbound.ok ? "" : unbound.message).toContain("repo-d");
   expect(fake.calls.filter((call) => call.method === "createWorktree")).toHaveLength(1);
   await hub.dispose();
+});
+
+test("dispatch refuses ambiguous multiple factory-bound repos with project copy", async () => {
+  const { db } = memoryDb();
+  const repoA: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_aaaaaaaaaaaaaaaa", displayName: "repo-a" };
+  const repoB: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_bbbbbbbbbbbbbbbb", displayName: "repo-b" };
+  const fake = fakeFactoryExec({
+    attachRepo: async (path) => ({ ok: true, value: path === "/fixture/a" ? repoA : repoB }),
+  });
+  try {
+    const hub = await mountedHubOn(db, {
+      factoryExec: fake.port,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+    });
+    await hub.attachRepo("/fixture/a", FACTORY);
+    await hub.attachRepo("/fixture/b", FACTORY);
+    const outcome = await hub.dispatchIntent(
+      FACTORY,
+      { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+      dispatchText("c1", "Ship without naming a repository"),
+    );
+    expect(outcome).toMatchObject({ ok: false, code: "INVALID_INPUT" });
+    const message = outcome.ok ? "" : outcome.message;
+    expect(message).toContain("当前项目挂载了多个仓库");
+    expect(message).not.toContain("工厂");
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
 });
 
 test("three factories with three bound repos dispatch concurrently without INVALID_INPUT", async () => {
@@ -9040,7 +9094,10 @@ test("acknowledgeDecision reconciles outbox and alarm ledgers, writes mstar view
     });
     const wildcard = await hub.acknowledgeDecision?.({ decisionId: "card-wildcard", optionId: "x", source: "outbox" });
     expect(wildcard).toMatchObject({ ok: false, acknowledged: true, deliveredToOrche: false, deliveryCode: "INVALID_BUNDLE" });
-    expect(wildcard?.message).toContain("INVALID_BUNDLE");
+    expect(wildcard?.message).toContain("看板回写失败");
+    expect(wildcard?.message).not.toContain("看板回写失败：看板回写失败");
+    expect(wildcard?.message).not.toContain("INVALID_BUNDLE");
+    expect(wildcard?.message).not.toContain("（");
     expect(decideCalls).toHaveLength(2);
 
     appendOutboxCard(shared, { cardId: "card-bad-option", tier: "L2", conclusion: "Choose", body: "x", options: [{ id: "a", label: "A" }], now: 2_300 });
@@ -9366,6 +9423,8 @@ test("acknowledgeDecision blocks TAKING_OVER, unclaimed and readonly targets wit
     });
     expect(failed).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "IO_FAILED" });
     expect(failed?.message).toContain("可稍后重试");
+    expect(failed?.message).not.toContain("IO_FAILED");
+    expect(failed?.message).not.toContain("（");
     expect(sendCalls).toBe(0);
     await hub2.dispose();
     await hub.dispose();
@@ -9891,13 +9950,50 @@ test("template dispatch delivers the composed task as initial message and verifi
     expect(templateSpec.task).toContain("[redacted]");
     expect(templateSpec.task).not.toContain("supersecretvalue123");
     expect(templateSpec.task).toContain("提交规矩: 提交前先跑定向测试");
-    expect(templateSpec.task).toContain("pm（研发 / session_role=pm）: claude");
+    expect(templateSpec.task).toContain("pm（项目经理 / session_role=pm）: claude");
     expect(templateSpec.task).toContain("/opt/mind/mstar-factory-mind mcp");
     expect(templateSpec.task).toContain("MINDCORE_MIND_ID=factory:factory-1");
     expect(templateFake.calls.some((call) => call.method === "sendToWorker")).toBe(false);
     await templateHub.dispose();
   } finally {
     await db.close();
+  }
+});
+
+test("outbox decision without a bound repo keeps clean project copy and structured view code", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fakeFactoryExec().port,
+      mstarView: {},
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const factory = await hub.createFactory("NoRepo");
+    appendOutboxCard(shared, {
+      cardId: "card-no-repo",
+      factoryId: factory!.id,
+      tier: "L2",
+      conclusion: "Decide?",
+      body: "x",
+      bundleId: "bundle-exact-1",
+      options: [{ id: "approve", label: "Approve" }],
+      now: 1_000,
+    });
+    const result = await hub.acknowledgeDecision?.({
+      decisionId: "card-no-repo",
+      optionId: "approve",
+      source: "outbox",
+    });
+    expect(result).toMatchObject({ ok: false, acknowledged: true, deliveryCode: "MSTAR_VIEW_DECIDE_FAILED" });
+    expect(result?.message).toContain("该项目未绑定可用仓库");
+    expect(result?.message).not.toContain("该工厂");
+    expect(result?.message).not.toContain("MSTAR_VIEW_DECIDE_FAILED");
+    expect(result?.message).not.toContain("（");
+    await hub.dispose();
+  } finally {
+    db.close();
   }
 });
 
@@ -10479,6 +10575,10 @@ test("I-000427: outbox card calls bridge.decide before sendToAlias, preserves ex
       deliveredToOrche: false,
       deliveryCode: "TIMEOUT",
     });
+    expect(a1?.message).toContain("看板回写失败");
+    expect(a1?.message).not.toContain("看板回写失败：看板回写失败");
+    expect(a1?.message).not.toContain("TIMEOUT");
+    expect(a1?.message).not.toContain("（");
     expect(viewCalls).toBe(1);
     expect(sendCalls).toBe(0);
     expect(callOrder).toEqual(["view"]);
@@ -10496,6 +10596,9 @@ test("I-000427: outbox card calls bridge.decide before sendToAlias, preserves ex
       deliveredToOrche: false,
       deliveryCode: "IO_FAILED",
     });
+    expect(a2?.message).toContain("暂缓");
+    expect(a2?.message).not.toContain("IO_FAILED");
+    expect(a2?.message).not.toContain("（");
     expect(viewCalls).toBe(2);
     expect(sendCalls).toBe(1);
     expect(callOrder).toEqual(["view", "view", "send"]);

@@ -300,6 +300,9 @@ const usePropsExchanges = signal(true);
 const controlledHcMode = signal(false);
 const controlledHcValue = signal(true);
 const noAliasMode = signal(false);
+const assistantName = signal("小星");
+const identityFail = signal(false);
+const adoptFail = signal(false);
 
 const fakeHub = {
   steerActor: async (actorId: string, _prompt: string) => {
@@ -320,6 +323,10 @@ const fakeHub = {
     return source.slice(0, filter?.limit ?? 500);
   },
   upsertActorIdentity: async (input: { readonly alias?: string; readonly duty?: string }) => {
+    if (identityFail()) {
+      lastEvent.set("identity-fail");
+      return { ok: false as const, code: "IO_FAILED" as const };
+    }
     activeActor.set({
       ...activeActor(),
       ...(input.alias !== undefined ? { alias: input.alias } : {}),
@@ -329,6 +336,10 @@ const fakeHub = {
     return { ok: true as const, value: {} };
   },
   adoptExternalActor: async (input: { readonly alias?: string }) => {
+    if (adoptFail()) {
+      lastEvent.set("adopt-fail");
+      return { ok: false as const, code: "WORKER_NOT_FOUND" as const };
+    }
     activeActor.set({ ...activeActor(), adoptionMode: "adopted_external" });
     lastEvent.set(`hub-adopt:${input.alias ?? ""}`);
     return { ok: true as const, value: {} };
@@ -470,6 +481,9 @@ const TOP_BUTTONS: readonly {
   },
   { testID: "harness-toggle-identity-cb", label: () => "id-cb", onPress: () => useIdentityCallbacks.set(!useIdentityCallbacks()) },
   { testID: "harness-toggle-prop-ex", label: () => "prop-ex", onPress: () => usePropsExchanges.set(!usePropsExchanges()) },
+  { testID: "harness-toggle-identity-fail", label: () => "id-fail", onPress: () => identityFail.set(!identityFail()) },
+  { testID: "harness-toggle-adopt-fail", label: () => "adopt-fail", onPress: () => adoptFail.set(!adoptFail()) },
+  { testID: "harness-assistant-xingzai", label: () => "星仔", onPress: () => assistantName.set("星仔") },
 ];
 
 const REFUSAL_BUTTONS: readonly {
@@ -584,6 +598,7 @@ mount(() => (
         <NodeInspectorDrawer
           open={open()}
           mode={mode()}
+          assistantName={assistantName()}
           activeTab={activeTab()}
           pair={activePair()}
           exchanges={previewOverride() ?? (usePropsExchanges() ? EXCHANGES : undefined)}

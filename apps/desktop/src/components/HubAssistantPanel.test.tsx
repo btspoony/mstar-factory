@@ -64,6 +64,25 @@ async function confirmL2(app: App, cardId: string, optionId: string) {
   await app.waitUntil(() => app.shows(`id:l2-record-${cardId}`), { timeout: 10000 });
 }
 
+test("welcome guide uses the current assistantName while default stays 小星", async () => {
+  const app = await ready();
+  await app.press("id:probe-empty-timeline");
+  await app.waitUntil(() => app.shows("id:hub-welcome-guide"), { timeout: 10000 });
+  expect(app.texts("id:hub-welcome-guide").join("\n")).toContain("你好，我是小星");
+
+  await app.press("id:assistant-rename-trigger");
+  await app.waitUntil(() => app.shows("id:assistant-rename-input"), { timeout: 10000 });
+  await app.clear("id:assistant-rename-input");
+  await app.paste("id:assistant-rename-input", { text: "星仔" });
+  await app.press("id:assistant-rename-save");
+  await app.waitUntil(
+    () => app.texts("id:hub-welcome-guide").join("\n").includes("你好，我是星仔"),
+    { timeout: 5000 },
+  );
+  expect(app.texts("id:hub-welcome-guide").join("\n")).not.toContain("小星");
+  expect(app.texts().join("\n")).not.toContain("小星");
+});
+
 test("renders single persistent thread with no New Chat action and Layer 1 boss copy", async () => {
   const app = await ready();
   const texts = app.texts();
@@ -420,8 +439,11 @@ test("four-path safe routing feedback renders direct pulse, inline claim, takeov
 
   await app.press("id:probe-route-takeover");
   await app.waitUntil(() => app.shows("id:route-notice-taking-over"), { timeout: 10000 });
-  expect(app.texts().join("\n")).toContain("对方正在被接管，已暂缓发送");
-  expect(app.texts().join("\n")).toContain("TAKING_OVER");
+  const takingL1 = app.texts("id:route-notice-text").join("\n");
+  expect(takingL1).toContain("对方正在被你亲自处理，消息已暂缓。");
+  expect(takingL1).not.toContain("TAKING_OVER");
+  expect(app.texts().join("\n")).not.toContain("TAKING_OVER");
+  expectCleanCopy(app.texts());
   await app.press("id:route-follow-up-alias");
   await app.waitUntil(() => app.texts().includes("follow:ops-lead"), { timeout: 10000 });
   expect(app.value("id:hub-composer-input")).toBe("@ops-lead 跟进 ");
@@ -442,10 +464,30 @@ test("four-path safe routing feedback renders direct pulse, inline claim, takeov
   await app.waitUntil(() => app.shows("id:route-notice-send-failed"), { timeout: 10000 });
   expect(app.texts("id:route-notice-title").join("")).toBe("未发送：@factory-ui 投递未完成");
   expect(app.texts().join("\n")).toContain("未发送：@factory-ui 投递未完成");
-  expect(app.texts().join("\n")).toContain("IO_FAILED");
+  const sendFailedL1 = app.texts("id:route-notice-text").join("\n");
+  expect(sendFailedL1).toContain("目标别名已匹配，但投递未完成，请稍后重试。");
+  expect(sendFailedL1).not.toContain("IO_FAILED");
+  expect(app.texts().join("\n")).not.toContain("IO_FAILED");
   expect(app.texts().join("\n")).not.toContain("找不到 @factory-ui");
   expect(app.shows("id:route-suggest-factory-ui")).toBe(false);
   expectCleanCopy(app.texts());
+
+  await app.press("id:probe-toggle-detail");
+  await app.waitUntil(() => app.texts().includes("detail:on"), { timeout: 10000 });
+  await app.press("id:probe-route-taking-over");
+  await app.waitUntil(
+    () => app.texts("id:route-notice-text").join("\n").includes("TAKING_OVER"),
+    { timeout: 5000 },
+  );
+  expect(app.texts("id:route-notice-text").join("\n")).toContain("对方正在被接管");
+  await app.press("id:probe-route-send-failed");
+  await app.waitUntil(
+    () => app.texts("id:route-notice-text").join("\n").includes("IO_FAILED"),
+    { timeout: 5000 },
+  );
+  expect(app.texts("id:route-notice-text").join("\n")).toContain("目标别名已匹配");
+  await app.press("id:probe-toggle-detail");
+  await app.waitUntil(() => app.texts().includes("detail:off"), { timeout: 10000 });
 });
 
 test("HubSettingsView settings-hc-label-sync defaults on, toggles off and calls onChangeHcLabelSync", async () => {
@@ -523,6 +565,62 @@ test("L2 pending count matches open cards through zero-preselection confirm and 
   await app.press("id:probe-same-minute");
   await app.waitUntil(() => app.texts("id:l2-pending-count")[0] === "2 项待拍板", { timeout: 10000 });
   expectCleanCopy(app.texts());
+});
+
+test("jump-to-L2 reveals the same off-screen card repeatedly in a long timeline", async () => {
+  const app = await ready();
+  await app.press("id:probe-long-l2");
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("长对话历史消息 1") && app.layout("id:l2-card-card-long-bottom") !== null,
+    { timeout: 10000 },
+  );
+  const visibleInStream = () => {
+    const stream = app.layout("id:hub-assistant-stream");
+    const card = app.layout("id:l2-card-card-long-bottom");
+    if (stream === null || card === null) return false;
+    return card.y >= stream.y - 1 && card.y + card.height <= stream.y + stream.height + 1;
+  };
+  expect(visibleInStream()).toBe(false);
+
+  await app.press("id:probe-jump-l2");
+  await app.waitUntil(visibleInStream, { timeout: 3000 });
+  expect(visibleInStream()).toBe(true);
+
+  for (let i = 0; i < 10 && visibleInStream(); i++) {
+    await app.scroll("id:hub-assistant-stream", -600);
+  }
+  if (visibleInStream()) {
+    for (let i = 0; i < 10 && visibleInStream(); i++) {
+      await app.scroll("id:hub-assistant-stream", 600);
+    }
+  }
+  expect(visibleInStream()).toBe(false);
+
+  await app.press("id:probe-jump-l2");
+  await app.waitUntil(visibleInStream, { timeout: 3000 });
+  expect(visibleInStream()).toBe(true);
+});
+
+test("jump-to-L2 reveals an off-screen card on the first mount after the panel was closed", async () => {
+  const app = await ready();
+  await app.press("id:probe-long-l2");
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("长对话历史消息 1") && app.layout("id:l2-card-card-long-bottom") !== null,
+    { timeout: 10000 },
+  );
+  await app.press("id:probe-close-panel");
+  await app.waitUntil(() => app.layout("id:l2-card-card-long-bottom") === null, { timeout: 3000 });
+
+  await app.press("id:probe-jump-l2");
+  await app.waitUntil(() => app.layout("id:l2-card-card-long-bottom") !== null, { timeout: 10000 });
+  const visibleInStream = () => {
+    const stream = app.layout("id:hub-assistant-stream");
+    const card = app.layout("id:l2-card-card-long-bottom");
+    if (stream === null || card === null) return false;
+    return card.y >= stream.y - 1 && card.y + card.height <= stream.y + stream.height + 1;
+  };
+  await app.waitUntil(visibleInStream, { timeout: 3000 });
+  expect(visibleInStream()).toBe(true);
 });
 
 test("L2 card feedback model keeps failed cards un-resolved with selected option and retry, and never fakes success", () => {

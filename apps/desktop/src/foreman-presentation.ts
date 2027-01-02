@@ -200,9 +200,9 @@ export function readOnlyReason(factory: ForemanFactory | null): ReadOnlyReason |
 export function readOnlyReasonText(reason: ReadOnlyReason): string {
   switch (reason) {
     case "unknown":
-      return "找不到该工厂，暂时无法发送。";
+      return "找不到该项目，暂时无法发送。";
     case "sleeping":
-      return "工厂正在休眠，当前仅可查看记录。";
+      return "项目正在休眠，当前仅可查看记录。";
     case "stale":
       return "状态已过期，先等待 Foreman 刷新后再回复。";
     case "unavailable":

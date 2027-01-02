@@ -3,6 +3,11 @@ import { createBus } from "../../../../packages/hub/src/bus.ts";
 import type { ForemanAlarm } from "../../../../packages/hub/src/foreman-alarms.ts";
 import type { PetActivity } from "./PetDock";
 import { watchPetActivity } from "../console-state";
+import {
+  DEFAULT_ASSISTANT_NAME,
+  MAX_ASSISTANT_NAME_LENGTH,
+  normalizeAssistantName,
+} from "../console-state-copy";
 
 // Mounts PetDock in the native-probe harness without mounting the Pet window
 // in the production shell before the native VoiceOver and hit-test gates pass.
@@ -34,7 +39,7 @@ test("shows only the onboarding worker as one accessible button", async () => {
   expect(app.layout("id:pet-worker")).toMatchObject({ width: 64, height: 64, clipped: false });
   expect(app.accessibility("id:pet-worker")).toMatchObject({
     role: "button",
-    label: "小星桌宠，点击回到看板并查看待定事项",
+    label: `${DEFAULT_ASSISTANT_NAME}桌宠，点击回到看板并查看待定事项`,
   });
 });
 
@@ -61,7 +66,7 @@ test("idle PetDock shows no badge and a press still opens the console", async ()
   expect(app.count("id:pet-badge")).toBe(0);
   expect(app.accessibility("id:pet-worker")).toMatchObject({
     role: "button",
-    label: "小星桌宠，点击回到看板并查看待定事项",
+    label: `${DEFAULT_ASSISTANT_NAME}桌宠，点击回到看板并查看待定事项`,
   });
 
   await app.press("id:pet-worker");
@@ -180,6 +185,25 @@ test("PetDock syncs persona name from activity and prop while keeping 64 x 64", 
   await app.waitUntil(() => app.accessibility("id:pet-worker")?.label === "阿星桌宠，点击回到看板并查看待定事项", { timeout: 10000 });
 });
 
+test("PetDock uses the shared assistant name defaults and normalizer", async () => {
+  expect(DEFAULT_ASSISTANT_NAME).toBe("小星");
+  expect(MAX_ASSISTANT_NAME_LENGTH).toBe(12);
+  expect(normalizeAssistantName("   ")).toBeNull();
+  expect(normalizeAssistantName("一二三四五六七八九十甲乙丙丁")).toBe("一二三四五六七八九十甲乙");
+  const app = await openPetDock();
+  expect(app.accessibility("id:pet-worker")).toMatchObject({
+    role: "button",
+    label: `${DEFAULT_ASSISTANT_NAME}桌宠，点击回到看板并查看待定事项`,
+  });
+  await app.press("id:pet-prop-rename");
+  const normalized = normalizeAssistantName("  阿星  ");
+  expect(normalized).toBe("阿星");
+  await app.waitUntil(
+    () => app.accessibility("id:pet-worker")?.label === `${normalized}桌宠，点击回到看板并查看待定事项`,
+    { timeout: 10000 },
+  );
+});
+
 test("PetDock entry links working, pending and renamed states through one discoverable button", async () => {
   const app = await openPetDock();
   await app.press("id:pet-activity-workers");
@@ -189,7 +213,7 @@ test("PetDock entry links working, pending and renamed states through one discov
   expect(app.shows("id:pet-working-badge")).toBe(true);
   expect(app.accessibility("id:pet-worker")).toMatchObject({
     role: "button",
-    label: "小星桌宠，点击回到看板并查看待定事项",
+    label: `${DEFAULT_ASSISTANT_NAME}桌宠，点击回到看板并查看待定事项`,
   });
 
   await app.press("id:pet-activity-renamed");
