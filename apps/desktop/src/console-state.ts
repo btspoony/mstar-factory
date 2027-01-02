@@ -59,7 +59,7 @@ export function engineDispatchCapability(engineId: string | null | undefined): {
     typeof engineId === "string" && engineId.trim().length > 0 ? `「${engineId.trim()}」` : "当前引擎";
   return {
     supported: false,
-    notice: `${label}暂不支持直接派活；可在「团队分工」配置驱动引擎或 Herdr .md 模板，或切换为支持的引擎（${SUPPORTED_DIRECT_ENGINE_LIST}）。`,
+    notice: `${label}暂不支持直接派活；可在「团队分工」配置驱动引擎或终端 .md 模板，或切换为支持的引擎（${SUPPORTED_DIRECT_ENGINE_LIST}）。`,
   };
 }
 

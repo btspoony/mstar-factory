@@ -4323,7 +4323,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
 
   const SUPPORTED_DIRECT_ENGINES_TEXT = "codex、claude、opencode、dsh、pi、omp";
   const UNSUPPORTED_WORKER_PROFILE_MESSAGE =
-    `当前引擎不支持直接派活。支持直派的引擎：${SUPPORTED_DIRECT_ENGINES_TEXT}；也可在「团队分工」配置驱动引擎或 Herdr .md 模板后再试。`;
+    `当前引擎不支持直接派活。支持直派的引擎：${SUPPORTED_DIRECT_ENGINES_TEXT}；也可在「团队分工」配置驱动引擎或终端 .md 模板后再试。`;
 
   const loadStoredTemplates = async (): Promise<readonly WorkTemplate[]> =>
     (options.readWorkTemplates

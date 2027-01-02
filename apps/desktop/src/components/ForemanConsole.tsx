@@ -3626,7 +3626,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           })
           .catch(() => {
             if (disposed || props.hub !== hub) return;
-            composerStatus.set("聚焦 Herdr 失败，请稍后重试。");
+            composerStatus.set("聚焦终端失败，请稍后重试。");
           });
         return;
       }
