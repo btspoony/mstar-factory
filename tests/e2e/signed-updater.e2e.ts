@@ -89,6 +89,15 @@ const EXPECTED_FILES = [
 
 describe.skipIf(process.platform !== "darwin")("the signed updater's packaged app", () => {
   beforeAll(async () => {
+    if (process.env.MSTAR_E2E_SKIP_PACKAGE === "1") {
+      // The workflow packaged the app and archive in an earlier step; fail loudly if either is missing.
+      const manifest = readJson<DesktopManifest>(join(DESKTOP, "nsh.json"));
+      const archive = join(OUT, `Morning-Star-Factory-${manifest.version}-macos-${ARCH}.tar.gz`);
+      if (!existsSync(APP) || !existsSync(archive)) {
+        throw new Error(`MSTAR_E2E_SKIP_PACKAGE=1 but the packaged app or archive is missing (expected ${APP} and ${archive})`);
+      }
+      return;
+    }
     await packageApp();
   }, PACKAGE_TIMEOUT_MS);
 

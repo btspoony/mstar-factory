@@ -14,6 +14,10 @@ inputs:
     description: "Restore and save Cargo/NSH build artifacts; disable for secondary installs in one job"
     required: false
     default: "true"
+  save-cache:
+    description: "Save the build caches from this action; set false to restore only and save after the build"
+    required: false
+    default: "true"
 
 outputs:
   version:
@@ -89,7 +93,7 @@ runs:
         echo "$DEST/bin" >> "$GITHUB_PATH"
         "$DEST/bin/nsh" -V
 
-    - name: Restore Cargo and NSH build caches
+    - name: Prepare Cargo cache keys
       if: inputs.cache-builds == 'true'
       shell: bash
       env:
@@ -105,8 +109,7 @@ runs:
         RUSTC="$(rustc --version 2>/dev/null || echo unavailable)"
         REGISTRY_KEY="cargo-registry|$RUNNER_OS|$RUNNER_ARCH|$RUSTC|$LOCK_HASH"
         BUILD_KEY="nsh-build|$RUNNER_OS|$RUNNER_ARCH|$NSH_TAG|$BUILD_KIND|$LOCK_HASH|$RUSTC"
-        # Cache keys are immutable; a per-run suffix avoids reservation races between attempts.
-        BUILD_KEY="$BUILD_KEY|$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        # Cache keys are immutable; one deterministic key replaces in place instead of per-run copies.
         echo "CARGO_REGISTRY_CACHE_KEY=$REGISTRY_KEY" >> "$GITHUB_ENV"
         echo "CARGO_TARGET_CACHE_KEY=$BUILD_KEY" >> "$GITHUB_ENV"
         echo "CARGO_REGISTRY_RESTORE_KEY=cargo-registry|$RUNNER_OS|$RUNNER_ARCH|$RUSTC" >> "$GITHUB_ENV"
@@ -121,10 +124,28 @@ runs:
         restore-keys: ${{ env.CARGO_REGISTRY_RESTORE_KEY }}
 
     - name: Cache NSH build artifacts
-      if: inputs.cache-builds == 'true'
+      if: inputs.cache-builds == 'true' && inputs.save-cache == 'true'
       uses: actions/cache@v4
       with:
         path: ${{ github.workspace }}/.cargo-target/${{ steps.release.outputs.version }}
         key: ${{ env.CARGO_TARGET_CACHE_KEY }}
         restore-keys: ${{ env.CARGO_TARGET_RESTORE_KEY }}
-        # Restores use the fixed release/profile prefix; saves use a unique run/attempt suffix.
+
+    - name: Restore NSH build artifacts
+      id: target-cache
+      if: inputs.cache-builds == 'true' && inputs.save-cache != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ github.workspace }}/.cargo-target/${{ steps.release.outputs.version }}
+        key: ${{ env.CARGO_TARGET_CACHE_KEY }}
+        restore-keys: ${{ env.CARGO_TARGET_RESTORE_KEY }}
+
+    - name: Export the restored target cache state
+      if: inputs.cache-builds == 'true' && inputs.save-cache != 'true'
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        echo "CARGO_TARGET_CACHE_HIT=${CACHE_HIT:-false}" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_CACHE_KEY=$CARGO_TARGET_CACHE_KEY" >> "$GITHUB_ENV"

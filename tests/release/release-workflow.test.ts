@@ -787,3 +787,336 @@ it("reports the captured gh error when the previous release assets cannot be lis
     expect(readFileSync(join(f.root, "gh.log"), "utf8").trim().split("\n")).toHaveLength(1);
   });
 }, 60_000);
+
+const MACOS = join(WORKFLOWS, "macos.yml");
+const ACTION = fileURLToPath(new URL("../../.github/actions/install-nsh/action.yml", import.meta.url));
+const E2E = fileURLToPath(new URL("../e2e/signed-updater.e2e.ts", import.meta.url));
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+
+/** Each job of a workflow, keyed by job id, from its `jobs:` entry to the next job or top-level key. */
+function jobBlocks(file: string): Map<string, string> {
+  const jobs = new Map<string, string[]>();
+  let current: string[] | undefined;
+  let inJobs = false;
+  for (const line of readFileSync(join(WORKFLOWS, file), "utf8").split("\n")) {
+    if (/^jobs:\s*$/.test(line)) {
+      inJobs = true;
+      continue;
+    }
+    if (!inJobs) continue;
+    if (line.trim() !== "" && !line.trimStart().startsWith("#") && !/^\s/.test(line)) break;
+    const job = /^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$/.exec(line);
+    if (job?.[1]) {
+      current = [];
+      jobs.set(job[1], current);
+      continue;
+    }
+    current?.push(line);
+  }
+  return new Map([...jobs].map(([name, body]) => [name, body.join("\n")]));
+}
+
+/** The `needs:` job ids of a job block, whether written inline, as a list or as one id. */
+function needsOf(block: string): string[] {
+  const lines = block.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = /^(\s*)needs:\s*(.*)$/.exec(lines[i] ?? "");
+    if (!match) continue;
+    const rest = (match[2] ?? "").replace(/#.*$/, "").trim();
+    if (rest.startsWith("[")) return [...rest.matchAll(/[A-Za-z0-9_-]+/g)].map((m) => m[0] ?? "");
+    if (rest !== "") return [rest.replace(/^["']|["']$/g, "")];
+    const indent = (match[1] ?? "").length;
+    const needs: string[] = [];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const next = lines[j] ?? "";
+      if (next.trim() === "" || next.trimStart().startsWith("#")) continue;
+      if (next.length - next.trimStart().length <= indent) break;
+      const item = /^\s*-\s*["']?([A-Za-z0-9_-]+)["']?\s*(?:#.*)?$/.exec(next);
+      if (item?.[1]) needs.push(item[1]);
+    }
+    return needs;
+  }
+  return [];
+}
+
+/** The YAML step (from its `- ` to the next sibling) that encloses `lines[index]`. */
+function stepAround(lines: string[], index: number): string {
+  let start = index;
+  while (start >= 0 && !/^\s*-\s/.test(lines[start] ?? "")) start -= 1;
+  if (start < 0) return "";
+  const indent = (lines[start] ?? "").length - (lines[start] ?? "").trimStart().length;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (line.trim() === "" || line.trimStart().startsWith("#")) continue;
+    const cur = line.length - line.trimStart().length;
+    if (cur < indent || (cur === indent && /^\s*-\s/.test(line))) {
+      end = i;
+      break;
+    }
+  }
+  return lines.slice(start, end).join("\n");
+}
+
+/** Every distinct step in `text` whose body mentions `needle`. */
+function stepsWith(text: string, needle: string): string[] {
+  const lines = text.split("\n");
+  const seen = new Set<string>();
+  const steps: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!(lines[i] ?? "").includes(needle)) continue;
+    const step = stepAround(lines, i);
+    if (seen.has(step)) continue;
+    seen.add(step);
+    steps.push(step);
+  }
+  return steps;
+}
+
+/** The last step of a job block (the end-of-job hooks live there). */
+function lastStep(block: string): string {
+  const lines = block.split("\n");
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (/^\s*-\s/.test(lines[i] ?? "")) return stepAround(lines, i);
+  }
+  return "";
+}
+
+/** The artifact `name:` values an `actions/upload-artifact` step in a job block ships. */
+function uploadedArtifacts(block: string): string[] {
+  const lines = block.split("\n");
+  const names: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!/uses:\s*actions\/upload-artifact/.test(lines[i] ?? "")) continue;
+    const step = stepAround(lines, i);
+    const match = /^\s+name:\s*["']?([^\s"'#]+)["']?\s*(?:#.*)?$/m.exec(step.slice(step.indexOf("upload-artifact")));
+    if (match?.[1]) names.push(match[1]);
+  }
+  return names;
+}
+
+/** Jobs whose install-nsh call caches builds (i.e. does not pass `cache-builds: false`). */
+function cachedJobs(file: string): [string, string][] {
+  return [...jobBlocks(file)].filter(([, block]) =>
+    /uses:\s*\.\/\.github\/actions\/install-nsh/.test(block) && !/cache-builds:\s*["']?false["']?/.test(block));
+}
+
+/** A workflow save step plus any `.github/scripts/*` helper it delegates its pruning to. */
+function saveSurface(step: string): string {
+  const extra = [...step.matchAll(/\.github\/scripts\/[A-Za-z0-9_./-]+/g)]
+    .map((match) => join(ROOT, match[0]))
+    .filter((path) => existsSync(path))
+    .map((path) => readFileSync(path, "utf8"));
+  return [step, ...extra].join("\n");
+}
+
+/** A step's normalized `if:` expression with `${{ }}` stripped and whitespace collapsed. */
+function ifConditionOf(step: string): string {
+  const raw = /^\s*if:\s*(.*)$/m.exec(step)?.[1] ?? "";
+  return raw.replace(/^\$\{\{\s*/, "").replace(/\s*\}\}$/, "").replace(/\s+/g, " ").trim();
+}
+
+it("disables Fat LTO for the daily macOS package host and compiles the companion without it", () => {
+  const jobs = jobBlocks("macos.yml");
+  const host = jobs.get("package-host") ?? "";
+  const mind = jobs.get("build-factory-mind") ?? "";
+  expect(host, "macos.yml must run the packager in a package-host job").not.toBe("");
+  expect(mind, "macos.yml must run the companion build in a build-factory-mind job").not.toBe("");
+  for (const [name, value] of [
+    ["CARGO_PROFILE_RUNNER_LTO", "off"],
+    ["CARGO_PROFILE_RUNNER_CODEGEN_UNITS", "16"],
+    ["CARGO_PROFILE_RUNNER_OPT_LEVEL", "1"],
+  ] as const) {
+    expect(host, `${name} on the daily package path`).toMatch(new RegExp(`${name}:\\s*["']?${value}["']?\\b`));
+  }
+  // The companion is a release-profile build; LTO=off is only for the runner profile.
+  for (const [name, value] of [
+    ["CARGO_PROFILE_RELEASE_OPT_LEVEL", "1"],
+    ["CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16"],
+  ] as const) {
+    expect(mind, `${name} on the companion build`).toMatch(new RegExp(`${name}:\\s*["']?${value}["']?\\b`));
+  }
+  expect(mind).not.toContain("CARGO_PROFILE_RUNNER_LTO");
+});
+
+it("keeps the formal release workflow free of the daily build-speed profile overrides", () => {
+  const release = readFileSync(WORKFLOW, "utf8");
+  for (const name of [
+    "CARGO_PROFILE_RUNNER_LTO",
+    "CARGO_PROFILE_RUNNER_CODEGEN_UNITS",
+    "CARGO_PROFILE_RUNNER_OPT_LEVEL",
+    "CARGO_PROFILE_RELEASE_OPT_LEVEL",
+    "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+  ]) {
+    expect(release, `${name} must not reach release.yml`).not.toContain(name);
+  }
+  // The shared action feeds release.yml too, so it must never set a profile override default.
+  const overrides = readFileSync(ACTION, "utf8").split("\n")
+    .filter((line) => !line.trimStart().startsWith("#") && /CARGO_PROFILE_[A-Z_]+\s*[:=]/.test(line));
+  expect(overrides).toEqual([]);
+  // release.yml keeps the action's default save path (no save-cache override).
+  expect(release).not.toContain("save-cache");
+  const releaseInstall = stepsWith(release, "actions/install-nsh").join("\n");
+  expect(releaseInstall, "release.yml keeps its Fat-LTO build-kind cache").toMatch(/build-kind:\s*"?release"?/);
+});
+
+it("runs the macOS companion build and host packaging in parallel behind a downstream bundle job", () => {
+  const jobs = jobBlocks("macos.yml");
+  const macos = jobs.get("macos");
+  const mind = jobs.get("build-factory-mind");
+  const host = jobs.get("package-host");
+  expect(macos, "macos job").toBeTruthy();
+  expect(mind, "build-factory-mind job").toBeTruthy();
+  expect(host, "package-host job").toBeTruthy();
+  if (!macos || !mind || !host) return;
+
+  // The macOS test job and the two build jobs start together; only the bundle waits on both.
+  expect(needsOf(macos)).toEqual([]);
+  expect(needsOf(mind)).not.toContain("package-host");
+  expect(needsOf(host)).not.toContain("build-factory-mind");
+  expect([...jobs].filter(([name]) => name !== "macos" && needsOf(jobs.get(name) ?? "").includes("macos"))).toEqual([]);
+
+  expect(mind).toContain("cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml");
+  const mindInstall = stepsWith(mind, "actions/install-nsh").join("\n");
+  expect(mindInstall, "the companion keeps its own install-nsh cache").toMatch(/build-kind:\s*"?companion"?/);
+  const hostInstall = stepsWith(host, "actions/install-nsh").join("\n");
+  expect(hostInstall, "the daily host isolates its cache from release.yml's Fat-LTO cache").toMatch(/build-kind:\s*"?daily"?/);
+  expect(hostInstall, "the daily host must not share release.yml's build-kind").not.toMatch(/build-kind:\s*"?release"?/);
+  expect(mind).toContain("actions/upload-artifact");
+  expect(host).toContain("nsh package --target macos --sign -");
+  expect(host).toContain("pnpm e2e");
+  expect(host, "the host job skips the e2e suite's own packaging").toMatch(/MSTAR_E2E_SKIP_PACKAGE(?::\s*["']?1["']?|=1)\b/);
+  expect(host).toContain("actions/upload-artifact");
+
+  const upstream = new Set(["macos", "build-factory-mind", "package-host"]);
+  const bundles = [...jobs].filter(([name, block]) =>
+    !upstream.has(name) && needsOf(block).includes("build-factory-mind") && needsOf(block).includes("package-host"));
+  expect(bundles, "one downstream bundle job needs both producers").toHaveLength(1);
+  const [bundleName, bundle] = bundles[0]!;
+  expect(bundleName).not.toBe("macos");
+
+  expect(bundle.match(/uses:\s*actions\/download-artifact/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+  for (const [name, block] of [["build-factory-mind", mind], ["package-host", host]] as const) {
+    const artifacts = uploadedArtifacts(block);
+    expect(artifacts.length, `${name} uploads its artifact`).toBeGreaterThan(0);
+    for (const artifact of artifacts) expect(bundle, `${bundleName} downloads ${artifact}`).toContain(artifact);
+  }
+  expect(bundle).toContain('MIND_TARGET="${CARGO_TARGET_DIR:-apps/desktop/ext/mstar-factory-mind/target}"');
+  expect(bundle).toContain('cp "$MIND_TARGET/release/mstar-factory-mind" "$APP/Contents/MacOS/mstar-factory-mind"');
+  expect(bundle).toContain("chmod 755");
+  expect(bundle).toContain('codesign --force --deep --sign - "$APP"');
+  expect(bundle).toContain("Inspect the packaged host");
+  expect(bundle).toContain("Archive and verify");
+  expect(bundle).toContain("actions/upload-artifact");
+  expect(bundle).toContain("mstar-desktop-macos");
+});
+
+it("drops per-run suffixes from the macOS cargo-git cache keys", () => {
+  const macos = readFileSync(MACOS, "utf8");
+  expect(macos).not.toContain("github.run_id");
+  expect(macos).not.toContain("github.run_attempt");
+});
+
+it("keeps the install-nsh target cache bounded and splits default save from restore-only callers", () => {
+  const action = readFileSync(ACTION, "utf8");
+  // Cache keys are immutable: a per-run suffix would save a fresh multi-GB copy on every run.
+  expect(action).not.toContain("GITHUB_RUN_ID");
+  expect(action).not.toContain("GITHUB_RUN_ATTEMPT");
+  expect(action).toContain("CARGO_TARGET_CACHE_KEY=");
+  // F1b fallback: keep the bounded `.cargo-target/$NSH_TAG` cache instead of a per-crate layer.
+  expect(action).toContain(".cargo-target/$NSH_TAG");
+  expect(action).toContain("CARGO_TARGET_DIR");
+
+  const saveCacheInput = /^  save-cache:\s*$([\s\S]*?)(?=^  \S|^\S)/m.exec(action)?.[1] ?? "";
+  expect(saveCacheInput, "install-nsh declares a save-cache input").not.toBe("");
+  expect(saveCacheInput, "save-cache defaults to true for unmodified release.yml").toMatch(/default:\s*["']?true["']?/);
+
+  // Default callers (release.yml) keep the one-step actions/cache@v4 with a deterministic key.
+  expect(action).toMatch(/actions\/cache@v4/);
+  expect(stepsWith(action, "actions/cache@v4").some((step) => step.includes("save-cache")), "the default cache step is gated by save-cache").toBe(true);
+  // Restore-only callers get actions/cache/restore@v4 and the hit/key handoff to an end-of-job save.
+  const restoreSteps = stepsWith(action, "actions/cache/restore@v4");
+  expect(restoreSteps.length, "restore-only cache path").toBeGreaterThan(0);
+  expect(restoreSteps.some((step) => /^\s*id:/m.test(step)), "the restore step exposes cache-hit").toBe(true);
+  expect(action).toContain("CARGO_TARGET_CACHE_HIT=");
+  expect(action).toContain("CARGO_TARGET_CACHE_KEY=");
+  expect(action, "the action must never save the target cache itself").not.toContain("actions/cache/save");
+});
+
+it("saves the pruned target cache at the end of each cache-enabled CI and macOS job", () => {
+  for (const file of ["ci.yml", "macos.yml"] as const) {
+    const jobs = cachedJobs(file);
+    expect(jobs.length, `${file} has cache-enabled install-nsh jobs`).toBeGreaterThan(0);
+    for (const [name, block] of jobs) {
+      expect(block, `${file} ${name} passes save-cache: false`).toMatch(/save-cache:\s*["']?false["']?/);
+      const step = lastStep(block);
+      expect(step, `${file} ${name} ends with an actions/cache/save step`).toContain("actions/cache/save@v4");
+      const pruneSteps = stepsWith(block, "bash .github/scripts/prune-cargo-target.sh");
+      expect(pruneSteps, `${file} ${name} has a Cargo target prune step`).toHaveLength(1);
+      const prune = pruneSteps[0]!;
+      const pruneIndex = block.indexOf(prune);
+      const saveIndex = block.indexOf(step);
+      expect(pruneIndex, `${file} ${name} prune step lives in the job`).toBeGreaterThan(-1);
+      expect(saveIndex, `${file} ${name} save step stays after the prune step`).toBeGreaterThan(pruneIndex);
+      const saveCondition = ifConditionOf(step);
+      const pruneCondition = ifConditionOf(prune);
+      expect(pruneCondition, `${file} ${name} prune and save share one condition`).toBe(saveCondition);
+      expect(saveCondition, `${file} ${name} save condition keeps always()`).toMatch(/\balways\(\)/);
+      expect(saveCondition, `${file} ${name} save condition gates on build-step success`).toMatch(/\bsteps\.[A-Za-z0-9_-]+\.outcome\s*==\s*['"]success['"]/);
+      expect(saveCondition, `${file} ${name} save condition skips exact cache hits`).toMatch(/\benv\.CARGO_TARGET_CACHE_HIT\s*!=\s*['"]true['"]/);
+      expect(step, `${file} ${name} saves the exported cache key`).toContain("CARGO_TARGET_CACHE_KEY");
+      expect(step, `${file} ${name} saves the bounded .cargo-target dir`).toMatch(/(?:\.cargo-target|CARGO_TARGET_DIR)/);
+
+      const surface = saveSurface(step);
+      for (const fragment of [
+        "debug/nsh-app-*",
+        "runner/nsh-app-*",
+        "release/mstar-factory-mind",
+        "*.dSYM",
+        "describe",
+        "incremental",
+        "tmp",
+      ]) {
+        expect(surface, `${file} ${name} prunes ${fragment}`).toContain(fragment);
+      }
+      expect((surface.match(/du -sh/g) ?? []).length, `${file} ${name} reports cache size before and after pruning`).toBeGreaterThanOrEqual(2);
+
+      // Safe pruning only: never delete fresh .rlibs by mtime; Cargo relinks them deterministically.
+      const code = surface.split("\n").filter((line) => !line.trimStart().startsWith("#")).join("\n");
+      expect(code, `${file} ${name} must not prune by mtime`).not.toMatch(/-not\s+-newer|-newermt/);
+      expect(code, `${file} ${name} must not delete .rlib artifacts`).not.toContain(".rlib");
+    }
+  }
+});
+
+it("lets the signed updater e2e skip packaging only when MSTAR_E2E_SKIP_PACKAGE=1", () => {
+  const source = readFileSync(E2E, "utf8");
+  expect(source).toContain("MSTAR_E2E_SKIP_PACKAGE");
+  // The suite still runs on macOS without the flag; the flag must not skip assertions wholesale.
+  const describeLine = source.split("\n").find((line) => line.includes("describe.skipIf(")) ?? "";
+  expect(describeLine).toContain('process.platform !== "darwin"');
+  expect(describeLine).not.toContain("MSTAR_E2E_SKIP_PACKAGE");
+
+  const lines = source.split("\n");
+  const start = lines.findIndex((line) => line.includes("beforeAll("));
+  expect(start, "e2e beforeAll hook").toBeGreaterThan(-1);
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^\s*\},\s*[^)]*\);\s*$/.test(lines[i] ?? "")) {
+      end = i + 1;
+      break;
+    }
+  }
+  const beforeAll = lines.slice(start, end).join("\n");
+  const guard = beforeAll.indexOf("MSTAR_E2E_SKIP_PACKAGE");
+  const call = beforeAll.indexOf("packageApp()");
+  expect(guard, "the packaging call is gated by MSTAR_E2E_SKIP_PACKAGE").toBeGreaterThan(-1);
+  expect(call, "packaging still runs by default").toBeGreaterThan(guard);
+  // Only the literal "1" skips packaging; every other value keeps the default `nsh package`.
+  const skipWhenOne = /MSTAR_E2E_SKIP_PACKAGE\s*(?:===|==)\s*["']1["']/.test(beforeAll);
+  const runUnlessOne = /MSTAR_E2E_SKIP_PACKAGE\s*(?:!==|!=)\s*["']1["']/.test(beforeAll);
+  expect(skipWhenOne || runUnlessOne, 'the guard compares MSTAR_E2E_SKIP_PACKAGE against "1"').toBe(true);
+  if (skipWhenOne && !runUnlessOne) {
+    expect(beforeAll.slice(guard, call), "the flag=1 branch returns before packaging").toMatch(/\b(?:return|else)\b/);
+  }
+});
