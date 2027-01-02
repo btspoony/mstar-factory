@@ -48,13 +48,11 @@ jobs:
         run: cd apps/desktop && nsh test App.test.tsx --target macos
       - name: Native updater coordinator tests
         run: cargo test --manifest-path apps/desktop/ext/updater-native/Cargo.toml
-      - name: Signed updater end-to-end
-        run: pnpm e2e
 
   package:
     runs-on: macos-15
     # Leave headroom for cold release builds so packaging does not time out mid-compile.
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
     steps:
@@ -68,13 +66,20 @@ jobs:
           restore-keys: |
             cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-
             cargo-git-${{ runner.os }}-${{ runner.arch }}-
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+          cache: pnpm
       - uses: ./.github/actions/install-nsh
         with:
           version: v0.12.0
           build-kind: release
-      - name: Package the local macOS app
-        # NSH 0.10+ signs only with --sign; "-" keeps the local ad-hoc signature.
-        run: cd apps/desktop && nsh package --target macos --sign -
+      - run: pnpm install --frozen-lockfile
+      - name: Signed updater end-to-end
+        run: pnpm e2e
       - name: Build and bundle the Factory Mind companion binary
         run: |
           set -euo pipefail
