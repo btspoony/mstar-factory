@@ -207,7 +207,7 @@ export function MemoryPanel(props: MemoryPanelProps) {
           </Text>
           <View class="flex-row flex-wrap items-center gap-2">
             <Text testID="memory-version-status" class="text-(length:--text-label) text-ink-faint">
-              {`Mindcore 0.6.2${
+              {`Mindcore 0.7.0${
                 props.mindcoreLiveConnected === true
                   ? " · 实时已连接"
                   : props.mindcoreLiveConnected === false

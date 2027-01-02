@@ -7,10 +7,10 @@ publish = false
 [workspace]
 
 [dependencies]
-agents-hub = { version = "0.7.0", default-features = false, features = ["claude", "codex", "omp-structured-shot"] }
+agents-hub = { version = "0.7.1", default-features = false, features = ["claude", "codex", "omp-structured-shot"] }
 async-trait = "0.1"
-mindcore-cli = { version = "0.6.2", features = ["deliberation"] }
-mindcore-runtime = { version = "0.6.2", default-features = false, features = ["spoke", "deliberation"] }
+mindcore-cli = { version = "0.7.0", features = ["deliberation"] }
+mindcore-runtime = { version = "0.7.0", default-features = false, features = ["spoke", "deliberation"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "time"] }
 
