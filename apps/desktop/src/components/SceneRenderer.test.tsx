@@ -104,10 +104,10 @@ const BOSS_COPY_REQUIRED = [
   "本机电脑",
   "工作室 Mini",
   "云端主机",
-  "总管",
-  "开发",
-  "核验",
-  "专项",
+  "工头",
+  "项目经理",
+  "验证管家",
+  "执行席位",
   "进行中",
   "等你拿主意",
   "卡住了",
@@ -723,6 +723,26 @@ test("p2 zones collapse to a single column below 900px measured viewport width",
   await app.waitUntil(() => app.accessibility("id:scene-zones-grid")?.label === "空间分区 双列", { timeout: 10000 });
 });
 
+test("summary card prefixes assistantName and defaults to 小星", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
+  await app.press("id:btn-theme-list");
+  await app.waitUntil(() => app.shows("id:scene-summary-card"), { timeout: 10000 });
+
+  const defaultSummary = app.texts("id:scene-summary-card").join("\n");
+  expect(defaultSummary).toContain("小星 · ");
+  expect(defaultSummary).not.toContain("星仔");
+
+  await app.press("id:btn-assistant-xingzai");
+  await app.waitUntil(
+    () => app.texts("id:scene-summary-card").join("\n").includes("星仔 · "),
+    { timeout: 5000 },
+  );
+  const customSummary = app.texts("id:scene-summary-card").join("\n");
+  expect(customSummary).toContain("星仔 · ");
+  expect(customSummary).not.toContain("小星");
+});
+
 test("both SceneRenderer themes render Layer 1 boss copy without jargon or fake metrics", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
@@ -843,18 +863,23 @@ test("actorDisplayTitle falls back to boss role labels, hides raw ids and uses e
     address: "hc-addr-1", kind: "managed_subagent", role: "pm", title: "hc-addr-1",
   });
   expect(actorDisplayTitle({ ...base, title: "看板主线" }, false)).toBe("看板主线");
-  expect(actorDisplayTitle(base, false)).toBe("开发");
-  expect(actorDisplayTitle({ ...base, title: "  " }, false)).toBe("开发");
-  expect(actorDisplayTitle({ ...base, role: "drt" }, false)).toBe("专项");
+  expect(actorDisplayTitle(base, false)).toBe("项目经理");
+  expect(actorDisplayTitle({ ...base, title: "  " }, false)).toBe("项目经理");
+  expect(actorDisplayTitle({ ...base, role: "drt" }, false)).toBe("执行席位");
+  expect(actorDisplayTitle({ ...base, role: "mgr" }, false)).toBe("验证管家");
   expect(actorDisplayTitle({ ...base, role: "external", kind: "external_hc" }, false)).toBe("hc-addr-1");
   expect(actorDisplayTitle(base, true)).toBe("hc-addr-1");
+  for (const legacyRole of ["总管", "开发", "核验", "专项"]) {
+    expect(actorDisplayTitle(base, false)).not.toBe(legacyRole);
+    expect(actorDisplayTitle({ ...base, role: "drt" }, false)).not.toBe(legacyRole);
+  }
 
   const orch = buildActor("o-1", {
     address: "local/mf-79f212aceb66ea21", factoryId: "f-gamma", title: "mf-79f212aceb66ea21",
   });
   expect(actorDisplayTitle(orch, false, "Gamma 产线")).toBe("Gamma 产线");
   expect(actorDisplayTitle(orch, false)).not.toContain("mf-79f212aceb66ea21");
-  expect(actorDisplayTitle(orch, false)).toBe("总管");
+  expect(actorDisplayTitle(orch, false)).toBe("工头");
   expect(actorDisplayTitle({ ...orch, repoDisplayName: "gamma-repo" }, false)).toBe("gamma-repo 产线");
   expect(actorDisplayTitle(orch, true, "Gamma 产线")).toBe("mf-79f212aceb66ea21");
   expect(actorDisplayTitle({ ...orch, title: "首页视觉方向打磨" }, false, "Gamma 产线")).toBe("首页视觉方向打磨");

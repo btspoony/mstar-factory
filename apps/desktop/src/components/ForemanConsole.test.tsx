@@ -392,8 +392,11 @@ test("module rail routes team, list, memory, settings and canvas views with boss
   expect(app.shows("id:role-card-pm")).toBe(true);
   expect(app.shows("id:role-card-mgr")).toBe(true);
   expect(app.shows("id:role-card-drt")).toBe(true);
-  for (const role of ["总管", "开发", "核验", "专项"]) {
+  for (const role of ["工头", "项目经理", "验证管家", "执行席位"]) {
     expect(app.texts()).toContain(role);
+  }
+  for (const legacyRole of ["总管", "开发", "核验", "专项"]) {
+    expect(app.texts()).not.toContain(legacyRole);
   }
   expect(app.texts()).toContain("默认按推荐方式安排，无需手动调整。");
   expect(app.shows("id:advanced-roles-list")).toBe(false);
@@ -482,7 +485,7 @@ test("create factory flow updates SceneRenderer actors and memory card, and memo
   await app.paste("id:new-factory-input", { text: "保存失败" });
   await app.press("id:new-factory-create");
   await app.waitUntil(() => app.shows("id:factory-error"), { timeout: 10000 });
-  expect(app.texts()).toContain("暂时无法保存工厂，请稍后重试。");
+  expect(app.texts()).toContain("暂时无法保存项目，请稍后重试。");
 
   await app.clear("id:new-factory-input");
   await app.paste("id:new-factory-input", { text: "首个工厂" });
@@ -528,6 +531,89 @@ test("inline rename in Hub Assistant syncs toggle button, rail Pet popover, and 
   expect(app.texts().join("\n")).toContain("阿明");
   expectCleanCopy(outsideViewTexts(app, "id:hub-settings-view"));
   expectCleanCopy(app.texts("id:hub-settings-view"), ["DesignMe"]);
+});
+
+test("no-project local composer keeps project copy instead of factory copy", async () => {
+  const app = await openWide();
+  await app.press("id:harness-no-chief-send");
+  await app.waitUntil(() => app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard"), { timeout: 10000 });
+  await sendComposer(app, "本地留言");
+  await app.waitUntil(
+    () => app.texts("id:hub-composer-status").join("\n").includes("尚未创建项目，消息仅保留在当前会话"),
+    { timeout: 5000 },
+  );
+  expect(app.texts().join("\n")).toContain("请先创建一个项目后，再下达指令。");
+  expect(app.texts().join("\n")).not.toContain("尚未创建工厂");
+  expect(app.texts().join("\n")).not.toContain("请先创建一个工厂");
+});
+
+test("unknown composer refusal hides raw codes in L1 and shows them in detailMode", async () => {
+  const app = await openWide();
+  await sendComposer(app, "未知拒绝码测试");
+  await app.waitUntil(
+    () => app.texts("id:hub-composer-status").join("\n").includes("暂时无法发送，请稍后再试"),
+    { timeout: 5000 },
+  );
+  expect(app.texts("id:hub-composer-status").join("\n")).not.toContain("UNKNOWN_REFUSAL_CODE");
+
+  await app.clear("id:hub-composer-input");
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === true, { timeout: 10000 });
+  await sendComposer(app, "未知拒绝码测试");
+  await app.waitUntil(
+    () => app.texts("id:hub-composer-status").join("\n").includes("UNKNOWN_REFUSAL_CODE"),
+    { timeout: 5000 },
+  );
+});
+
+test("renamed assistant flows through welcome, memory, summary, receipt and claim hint", async () => {
+  const app = await openWide();
+  expect(app.texts().join("\n")).toContain("你好，我是小星");
+  await app.press("id:assistant-rename-trigger");
+  await app.waitUntil(() => app.shows("id:assistant-rename-input"), { timeout: 10000 });
+  await app.clear("id:assistant-rename-input");
+  await app.paste("id:assistant-rename-input", { text: "星仔" });
+  await app.press("id:assistant-rename-save");
+  await app.waitUntil(() => app.texts().join("\n").includes("你好，我是星仔"), { timeout: 5000 });
+  expect(app.texts("id:hub-welcome-guide").join("\n")).toContain("你好，我是星仔");
+  expect(app.texts("id:hub-welcome-guide").join("\n")).not.toContain("小星");
+
+  await app.press("id:rail-item-memory");
+  await app.waitUntil(() => app.shows("id:memory-page-subtitle"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:memory-page-subtitle").join("\n").includes("管理星仔在每个项目中记住的偏好。"),
+    { timeout: 5000 },
+  );
+  expect(app.texts("id:memory-page-subtitle").join("\n")).not.toContain("小星");
+
+  await app.press("id:rail-item-canvas");
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
+  await createFactoryWithActor(app, "命名项目");
+  await sendComposer(app, "自然完成");
+  await app.waitUntil(
+    () => app.texts("id:dispatch-receipt-text").join("\n").includes("已提交给星仔"),
+    { timeout: 5000 },
+  );
+  expect(app.texts("id:dispatch-receipt").join("\n")).not.toContain("小星");
+
+  await app.press("id:harness-plain-list");
+  await app.waitUntil(() => app.shows("id:scene-summary-card"), { timeout: 5000 });
+  const summary = app.texts("id:scene-summary-card").join("\n");
+  expect(summary).toContain("星仔 · ");
+  expect(summary).not.toContain("小星");
+  await app.press("id:harness-plain-list");
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
+
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-c-harness"), { timeout: 15000 });
+  await app.press("id:scene-actor-select-c-harness");
+  await app.waitUntil(
+    () => app.shows("id:node-inspector-drawer") && app.shows("id:adopt-external-section"),
+    { timeout: 10000 },
+  );
+  const claim = app.texts("id:adopt-external-section").join("\n");
+  expect(claim).toContain("认领后允许星仔直接向 @harness 派活。");
+  expect(claim).not.toContain("小星");
 });
 
 test("alarm creates L2 card with ZERO preselection; confirm clears badge, keeps timeline record and returns composer focus", async () => {
@@ -587,7 +673,7 @@ test("refused composer send preserves draft text instead of discarding it", asyn
 
   await sendComposer(app, "模拟拒绝保留这段草稿");
 
-  await app.waitUntil(() => app.texts().includes("工厂正在处理上一条消息，请稍后再试"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("项目正在处理上一条消息，请稍后再试"), { timeout: 10000 });
   expect(app.enabled("id:hub-composer-send")).toBe(true);
   expect(app.value("id:hub-composer-input")).toBe("模拟拒绝保留这段草稿");
 });
@@ -1998,16 +2084,31 @@ test("@alias composer sends map four safe routing paths and fall back when W1 me
   await sendComposer(app, "@io-fail 触发投递失败");
   await app.waitUntil(() => app.shows("id:route-notice-send-failed"), { timeout: 10000 });
   expect(app.texts("id:route-notice-title").join("")).toContain("未发送：@io-fail 投递未完成");
-  expect(app.texts("id:route-notice-text").join("")).toContain("IO_FAILED");
+  expect(app.texts("id:route-notice-text").join("")).not.toContain("IO_FAILED");
+  expect(app.texts("id:hub-composer-status").join("")).not.toContain("IO_FAILED");
+  expect(app.texts("id:dispatch-receipt").join("\n")).not.toContain("IO_FAILED");
   expect(app.texts("id:route-notice-title").join("")).not.toContain("找不到");
+
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === true, { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:route-notice-text").join("").includes("IO_FAILED"), { timeout: 5000 });
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === false, { timeout: 10000 });
   await app.clear("id:hub-composer-input");
 
   await sendComposer(app, "@missing-label 触发标签缺失");
   await app.waitUntil(() => {
-    const texts = app.texts("id:route-notice-text").join("");
-    return app.shows("id:route-notice-send-failed") && texts.includes("WORKER_NOT_FOUND");
+    return app.shows("id:route-notice-send-failed")
+      && app.texts("id:route-notice-title").join("").includes("@missing-label");
   }, { timeout: 10000 });
   expect(app.texts("id:route-notice-title").join("")).toContain("未发送：@missing-label 投递未完成");
+  expect(app.texts("id:route-notice-text").join("")).not.toContain("WORKER_NOT_FOUND");
+  expect(app.texts("id:hub-composer-status").join("")).not.toContain("WORKER_NOT_FOUND");
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === true, { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:route-notice-text").join("").includes("WORKER_NOT_FOUND"), { timeout: 5000 });
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === false, { timeout: 10000 });
   expect(app.shows("id:route-suggest-mindcore")).toBe(false);
   await app.clear("id:hub-composer-input");
 

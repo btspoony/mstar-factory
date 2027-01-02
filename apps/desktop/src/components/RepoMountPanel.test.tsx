@@ -38,6 +38,7 @@ test("page mode drops dialog chrome, leads with + 新建项目, uses unified cop
   expect(pageCopy).not.toContain("仓库管理");
   expect(pageCopy).not.toContain("挂载目录");
   expect(pageCopy).not.toContain("绑定工厂");
+  expect(pageCopy).not.toContain("未绑定工厂");
 
   await fillAndAttach(app, "/tmp/not-a-repo");
   await app.waitUntil(() => app.shows("id:repo-mount-error"), { timeout: 10000 });
@@ -103,16 +104,38 @@ test("page mode drops dialog chrome, leads with + 新建项目, uses unified cop
   expect(joined).not.toContain("REPO_NOT_ATTACHED");
   for (const word of FORBIDDEN_COPY) expect(joined).not.toContain(word);
   expect(joined).not.toContain("绑定工厂：");
+  expect(joined).not.toContain("绑定项目：");
+  expect(joined).not.toContain("未绑定工厂");
+  expect(joined).not.toContain("未绑定项目");
   expect(joined).not.toContain("仓库管理");
 });
 
-test("legacy callers without detailMode keep the repo-panel-close path and 目录 counts", async () => {
+test("legacy callers without detailMode keep the repo-panel-close path, 目录 counts and project binding copy", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
   await app.press("id:repo-mode-legacy");
   await app.waitUntil(() => app.shows("id:repo-panel-close"), { timeout: 10000 });
   expect(app.accessibility("id:repo-mount-panel")?.role).not.toBe("dialog");
   expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 目录");
+
+  await fillAndAttach(app, "/tmp/alpha");
+  await app.waitUntil(
+    () => app.texts("id:repo-binding-repo_alpha").join("").includes("绑定项目："),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:repo-binding-repo_alpha").join("").trim()).toBe("绑定项目：一号工厂 (factory-1)");
+
+  await app.press("id:repo-bind-factory-none");
+  await fillAndAttach(app, "/tmp/locked");
+  await app.waitUntil(
+    () => app.texts("id:repo-binding-repo_locked").join("").trim() === "未绑定项目",
+    { timeout: 10000 },
+  );
+  const legacyCopy = app.texts("id:repo-mount-panel").join("\n");
+  expect(legacyCopy).toContain("绑定项目");
+  expect(legacyCopy).not.toContain("绑定工厂");
+  expect(legacyCopy).not.toContain("未绑定工厂");
+
   await app.press("id:repo-panel-close");
   await app.waitUntil(() => !app.shows("id:repo-mount-panel"), { timeout: 10000 });
   expect(app.shows("id:repo-path-input")).toBe(false);
@@ -332,6 +355,39 @@ test("executeLaunchOrche catches a throwing fallback handler when launchFactoryO
     clearDraft: false,
     notice: "新开工头请求失败，请稍后重试",
   });
+});
+
+test("fallback launch notice follows the current assistantName through prop and executeLaunchOrche", async () => {
+  const direct = await executeLaunchOrche({
+    hub: {} as unknown as SingleProcessHub,
+    factoryId: "factory-1",
+    repoHandle: "repo_alpha",
+    task: "推进任务",
+    assistantName: "星仔",
+    onFallbackLaunchOrche: () => {},
+  });
+  expect(direct).toEqual({
+    launched: false,
+    clearDraft: false,
+    notice: "一键开工头接口暂未接入，已转入星仔派活入口并填入草稿，确认后发送",
+  });
+
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
+  await app.press("id:repo-fallback-on");
+  await app.press("id:repo-assistant-xingzai");
+  await fillAndAttach(app, "/tmp/alpha");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_alpha"), { timeout: 10000 });
+  await app.scroll("id:repo-mount-scroll", 300);
+  await app.press("id:repo-launch-orche-factory-1");
+  await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
+  await app.paste("id:repo-launch-task-factory-1", { text: "确认星仔接手" });
+  await app.press("id:repo-launch-confirm-factory-1");
+  await app.waitUntil(
+    () => app.texts("id:repo-project-notice").join("").includes("已转入星仔派活入口并填入草稿，确认后发送"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:repo-project-notice").join("")).not.toContain("小星");
 });
 
 test("explicitLaunchFailure maps refusal codes and raw statuses to Chinese notices without raw tokens", () => {

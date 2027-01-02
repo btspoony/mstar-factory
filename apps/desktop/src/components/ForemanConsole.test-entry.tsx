@@ -543,6 +543,7 @@ function createFakeHub(options?: {
   readonly withL2LoopSnapshot?: boolean;
   readonly l2LoopScenario?: "deferred-retry" | "view-fail-delivered" | "same-card-deferred" | "stale-persist-view" | "overlap-persist";
   readonly failWhenReady?: boolean;
+  readonly withoutChiefSend?: boolean;
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -802,6 +803,7 @@ function createFakeHub(options?: {
       consoleSendLog.set([...consoleSendLog(), text]);
       if (consoleSendFail()) return { status: "busy" };
       if (text.includes("模拟拒绝")) return { status: "busy" };
+      if (text.includes("未知拒绝")) return { status: "refused", reason: "UNKNOWN_REFUSAL_CODE" };
       pushChief("human", text);
       chiefLastHuman = text;
       if (text.includes("告警")) {
@@ -1507,6 +1509,9 @@ function createFakeHub(options?: {
       },
     });
   }
+  if (options?.withoutChiefSend === true) {
+    delete (hub as unknown as Record<string, unknown>).sendChiefMessage;
+  }
   Object.defineProperties(hub, {
     steerChief: {
       configurable: true,
@@ -1820,6 +1825,8 @@ const HARNESS_BUTTONS: readonly {
   },
   { testID: "harness-hub-fail", label: "坏", onPress: () => { liveHub.set(createFakeHub({ failWhenReady: true })); } },
   { testID: "harness-hub-ready", label: "好", onPress: () => { savedHub = null; liveHub.set(createFakeHub()); } },
+  { testID: "harness-no-chief-send", label: "无主", onPress: () => { savedHub = null; liveHub.set(createFakeHub({ withoutChiefSend: true })); } },
+  { testID: "harness-plain-list", label: "列", onPress: () => { sceneRendererIdOverride.set(sceneRendererIdOverride() === "plain-list" ? undefined : "plain-list"); } },
   { testID: "harness-alert-clear", label: "清", onPress: () => engineAlert.set(null) },
   { testID: "harness-alert-missing", label: "失", onPress: () => engineAlert.set("引擎不可用 reason=missing") },
   { testID: "harness-alert-untrusted", label: "信", onPress: () => engineAlert.set("引擎不可用 reason=untrusted") },

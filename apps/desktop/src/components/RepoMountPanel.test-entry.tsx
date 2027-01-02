@@ -82,6 +82,8 @@ const open = signal(true);
 const boundFactory = signal<string | null>("factory-1");
 const detailMode = signal<boolean | undefined>(false);
 const factoriesOn = signal(true);
+const assistantName = signal("小星");
+const fallbackEnabled = signal(false);
 
 mount(() => (
   <Window
@@ -101,6 +103,8 @@ mount(() => (
         hub={hub}
         open={open()}
         detailMode={detailMode()}
+        assistantName={assistantName()}
+        onFallbackLaunchOrche={fallbackEnabled() ? () => {} : undefined}
         factories={
           factoriesOn()
             ? [{ id: "factory-1", name: "一号工厂" }, { id: "factory-2", name: "二号工厂" }]
@@ -121,6 +125,12 @@ mount(() => (
         </Button>
         <Button testID="repo-mode-no-projects" onPress={() => factoriesOn.set(false)}>
           <Text class="text-(length:--text-label) text-ink-dim">empty</Text>
+        </Button>
+        <Button testID="repo-assistant-xingzai" onPress={() => assistantName.set("星仔")}>
+          <Text class="text-(length:--text-label) text-ink-dim">星仔</Text>
+        </Button>
+        <Button testID="repo-fallback-on" onPress={() => fallbackEnabled.set(true)}>
+          <Text class="text-(length:--text-label) text-ink-dim">fallback</Text>
         </Button>
       </View>
     </View>
