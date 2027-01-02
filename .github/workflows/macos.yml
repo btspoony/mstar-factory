@@ -17,7 +17,7 @@ permissions:
 jobs:
   macos:
     runs-on: macos-15
-    # Cold AppKit NSH build, updater-native tests, and pnpm e2e exceeded 30 min (run 51752061122).
+    # Cold AppKit NSH build and updater-native tests exceeded 30 min (run 51752061122).
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"

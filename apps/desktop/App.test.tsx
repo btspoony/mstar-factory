@@ -60,6 +60,7 @@ const chromeOf = (state: WindowState) => ({
 function isExpectedConsoleSize(state: WindowState, area?: Bounds | null): boolean {
   const content = state.contentBounds.size;
   if (area) {
+    if (content.width === ONBOARDING_CONTENT.width && content.height === ONBOARDING_CONTENT.height) return false;
     const chrome = chromeOf(state);
     const expectedWidth = Math.min(CONSOLE_CONTENT.width, Math.max(MIN_CONTENT.width, Math.floor(area.size.width - chrome.width)));
     const expectedHeight = Math.min(CONSOLE_CONTENT.height, Math.max(MIN_CONTENT.height, Math.floor(area.size.height - chrome.height)));
@@ -386,6 +387,10 @@ test("saved preferences open the real console window at 1360x860", async () => {
   }, { timeout: 15000 });
   const state = app.window("console").state()!;
   expect(isExpectedConsoleSize(state)).toBe(true);
+  // The headless test display is a fixed 1920x1080 work area, so a regression must keep the exact console content.
+  if (state.display === "0000000000000001") {
+    expect(state.contentBounds.size).toEqual(CONSOLE_CONTENT);
+  }
   expect(app.shows("id:onboarding")).toBe(false);
 });
 
@@ -409,6 +414,10 @@ test("verified setup completion expands the real console window from 800x560 to 
   }, { timeout: 15000 });
   const state = app.window("console").state()!;
   expect(isExpectedConsoleSize(state)).toBe(true);
+  // The headless test display is a fixed 1920x1080 work area, so a regression must keep the exact console content.
+  if (state.display === "0000000000000001") {
+    expect(state.contentBounds.size).toEqual(CONSOLE_CONTENT);
+  }
 });
 
 test("a single ready engine enters the Hub, and Settings shows its official name with 更换驱动引擎", async () => {
@@ -562,6 +571,10 @@ test("reading preferences opens the console window directly at its saved size wi
   }, { timeout: 15000 });
   const state = app.window("console").state()!;
   expect(isExpectedConsoleSize(state)).toBe(true);
+  // The headless test display is a fixed 1920x1080 work area, so a regression must keep the exact console content.
+  if (state.display === "0000000000000001") {
+    expect(state.contentBounds.size).toEqual(CONSOLE_CONTENT);
+  }
   expect(app.shows("id:onboarding")).toBe(false);
   expect(app.shows("id:foreman-console")).toBe(true);
 });
@@ -602,6 +615,7 @@ test("isExpectedConsoleSize discriminates the clamped console frame from onboard
   };
   const smallArea = { origin: { x: 0, y: 0 }, size: { width: 1280, height: 700 } };
   const largeArea = { origin: { x: 0, y: 0 }, size: { width: 1920, height: 1080 } };
+  const tinyArea = { origin: { x: 0, y: 0 }, size: { width: 800, height: 560 + chrome } };
   const clampState = stateAt(1280, 672);
   const onboardingState = stateAt(800, 560);
   const largeState = stateAt(1360, 860);
@@ -609,6 +623,7 @@ test("isExpectedConsoleSize discriminates the clamped console frame from onboard
   expect(isExpectedConsoleSize(clampState, smallArea)).toBe(true);
   expect(isExpectedConsoleSize(clampState, largeArea)).toBe(false);
   expect(isExpectedConsoleSize(onboardingState, smallArea)).toBe(false);
+  expect(isExpectedConsoleSize(onboardingState, tinyArea)).toBe(false);
   expect(isExpectedConsoleSize(onboardingState)).toBe(false);
   expect(isExpectedConsoleSize(largeState, smallArea)).toBe(false);
   expect(isExpectedConsoleSize(largeState, largeArea)).toBe(true);
