@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "agents-hub"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aafb158eb84dfdcd058bcc032be6bc5f031216d2dc50583026db88d04f7fb82a"
+checksum = "746ddb53a02c2573e26e7e4373753a02c8305b8ad2b28437e699a7ed63fa04af"
 dependencies = [
  "async-trait",
  "claude-codes",
@@ -1749,9 +1749,9 @@ dependencies = [
 
 [[package]]
 name = "mindcore-base"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11a8765d23fab37c5e0a06bfb358ff4173f3732cc106f120b3fd60f987e1010d"
+checksum = "a4eeb92c138e98bad2e98c310cce1f53f071fcd05c0b4a0757eda6fd0a24c219"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1764,9 +1764,9 @@ dependencies = [
 
 [[package]]
 name = "mindcore-cli"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abe9bcf57a51f9acf710b23fede7a42da0039c46127adbf7ad1570f00e628704"
+checksum = "e442393a54f60bb10b77cfe4a6c1c223d1729cd682690ba3b186f454207d8340"
 dependencies = [
  "chrono",
  "clap",
@@ -1779,9 +1779,9 @@ dependencies = [
 
 [[package]]
 name = "mindcore-runtime"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2b39c2561c34bdd4f2e60a86697820b3e61ec71dd91322e509ce46506412bf7"
+checksum = "4947b60e71cc7f4c2337de05a26ae41de73f98151ca562f60ddcd4b77d5f77bf"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1805,9 +1805,9 @@ dependencies = [
 
 [[package]]
 name = "mindcore-spi"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cce7dd006ca4a72a4d0c6b07b00c4360c3131eeca87a12b4056eab973e11aaf"
+checksum = "8e565cb7d1de2dcf5da7e889cffebcefdb01c4e50799c1873658ad771dfe9dda"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1823,9 +1823,9 @@ dependencies = [
 
 [[package]]
 name = "mindcore-sqlite"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f4a9910e986dd21b3a1592398e2137a5fcd3cd495252b0358a3841b78a74d59"
+checksum = "c27f1b27e8e813c6ad57209bf5b7a1185b446b48f4d30c836e0f6143475ee7eb"
 dependencies = [
  "async-trait",
  "blake3",

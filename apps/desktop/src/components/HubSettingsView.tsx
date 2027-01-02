@@ -81,7 +81,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
     return connected ? "实时同步已就绪" : "暂时未实时同步";
   };
   const memorySummary = () =>
-    detailMode() ? `Mindcore 0.6.2 · ${memoryStatus()}` : `已开启 · ${memoryStatus()}`;
+    detailMode() ? `Mindcore 0.7.0 · ${memoryStatus()}` : `已开启 · ${memoryStatus()}`;
 
   const saveNameButton = () => {
     const dirty = nameDirty();

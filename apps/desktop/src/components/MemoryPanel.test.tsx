@@ -413,7 +413,7 @@ test("MemoryPanel full page hides the MCP banner in L1, wires real MCP three sta
   await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === true, { timeout: 10000 });
   await app.waitUntil(() => app.shows("id:memory-denoise-banner"), { timeout: 10000 });
   expect(app.texts("id:memory-denoise-hint").join("\n")).toContain("已去噪：仅沉淀规矩/决定/纠偏");
-  expect(app.texts("id:memory-version-status").join("\n")).toContain("Mindcore 0.6.2");
+  expect(app.texts("id:memory-version-status").join("\n")).toContain("Mindcore 0.7.0");
 
   await app.press("id:memory-scope-factory-1");
   await app.waitUntil(
@@ -449,6 +449,6 @@ test("MemoryPanel full page hides the MCP banner in L1, wires real MCP three sta
   await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
 
   expect(app.texts("id:memory-denoise-hint").join("\n")).toContain("已去噪：仅沉淀规矩/决定/纠偏");
-  expect(app.texts("id:memory-version-status").join("\n")).toContain("Mindcore 0.6.2");
+  expect(app.texts("id:memory-version-status").join("\n")).toContain("Mindcore 0.7.0");
   expect(app.texts("id:memory-mcp-status").join("\n")).toContain("mstar-factory-mind MCP：");
 });

@@ -850,7 +850,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     }
     if (showMind() && props.mind !== null) {
       return detailMode()
-        ? `Mindcore 0.6.2 · rev ${props.mind.rev} · ${pendingCount()} 条 capture 待归并`
+        ? `Mindcore 0.7.0 · rev ${props.mind.rev} · ${pendingCount()} 条 capture 待归并`
         : `已记住 ${props.mind.cognitionCount} 条偏好 · ${pendingCount()} 条新经验等你点头`;
     }
     if (showCollab()) {

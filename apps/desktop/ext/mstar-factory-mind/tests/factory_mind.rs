@@ -388,7 +388,7 @@ fn stdio_cli_reports_version_and_skill_without_starting_server() {
         .expect("version");
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("0.6.2"), "version output: {text}");
+    assert!(text.contains("0.7.0"), "version output: {text}");
     let skill = Command::new(env!("CARGO_BIN_EXE_mstar-factory-mind"))
         .arg("--skill")
         .output()

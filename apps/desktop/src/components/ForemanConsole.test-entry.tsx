@@ -225,7 +225,7 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
     ],
     memories: [
       {
-        scope: "factory", factoryId: "factory-1", label: "mstar-factory · Mindcore 0.6.2", rev: 12,
+        scope: "factory", factoryId: "factory-1", label: "mstar-factory · Mindcore 0.7.0", rev: 12,
         rememberedCount: 8, pendingCount: 2, notes: ["喜欢简洁排版"], liveConnected: true,
         mcpBinaryAvailable: true, mcpCommandHint: "mstar-factory-mind --stdio --factory factory-1",
         candidates: [
@@ -233,7 +233,7 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
         ],
       },
       {
-        scope: "factory", factoryId: "factory-2", label: "预览项目 · Mindcore 0.6.2", rev: 7,
+        scope: "factory", factoryId: "factory-2", label: "预览项目 · Mindcore 0.7.0", rev: 7,
         rememberedCount: 5, pendingCount: 1, notes: ["先给结论和效果"], liveConnected: true,
         mcpBinaryAvailable: false,
         candidates: [
@@ -241,7 +241,7 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
         ],
       },
       {
-        scope: "hub", label: "跨项目共享偏好 · Mindcore 0.6.2", rev: 4,
+        scope: "hub", label: "跨项目共享偏好 · Mindcore 0.7.0", rev: 4,
         rememberedCount: 16, pendingCount: 0, notes: ["只展示真实已耗时"], candidates: [], liveConnected: true,
       },
     ],

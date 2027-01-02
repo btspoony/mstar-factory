@@ -3,10 +3,10 @@
   "packages": [
     {
       "name": "agents-hub-nshm",
-      "version": "0.7.0",
+      "version": "0.7.1",
       "source": "crates.io",
-      "checksum": "sha256-35feb180ff73cd3271be98d6a300ca1ba00e07709aabe2d844f85dfd4e662b2a",
-      "dir": "agents-hub-nshm/0.7.0",
+      "checksum": "sha256-897333711ae8e27bbcd9cd380a743a3bf7e0b35713db624653ffc162b5a89936",
+      "dir": "agents-hub-nshm/0.7.1",
       "module": "agents-hub"
     },
     {
@@ -17,10 +17,10 @@
     },
     {
       "name": "mindcore-nshm",
-      "version": "0.6.2",
+      "version": "0.7.0",
       "source": "crates.io",
-      "checksum": "sha256-0c4c415a9a18ae69e79a4b4fe022e7ec3682f218ade4a11f32cede89e15d72e1",
-      "dir": "mindcore-nshm/0.6.2",
+      "checksum": "sha256-ec69a9c61122ae6df93f7a8b09ff0ced9461211a6993024d8261083c4bda9819",
+      "dir": "mindcore-nshm/0.7.0",
       "module": "mindcore"
     },
     {
