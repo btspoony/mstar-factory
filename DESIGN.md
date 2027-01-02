@@ -259,7 +259,7 @@ Light-theme decisions (the dark file carries the approved Obsidian Carbon values
 | `bubble` | `#1b1f29` | `#e0efff` | selected badge and chip surface |
 | `edge` | `#22252d` | `#dbe3ef` | default border weight |
 | `edge-strong` | `#313540` | `#c3cfdf` | stronger border weight |
-| `ink-faint` | `#767c8a` | `#536784` | quiet metadata that keeps contrast |
+| `ink-faint` | `#858b9a` | `#536784` | quiet metadata that keeps contrast |
 | `ink-dim` | `#b4b9c4` | `#344966` | secondary text at body contrast |
 | `ink` | `#f2f4f7` | `#11243d` | primary text |
 | `accent` | `#a9d5ff` | `#15599c` | theme blue darkened for white surfaces |

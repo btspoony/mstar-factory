@@ -51,6 +51,46 @@ const loadTheme = (path) => JSON.parse(readFileSync(resolve(app, path), "utf8"))
 const designLight = () => parseDesign(read("../../DESIGN.md"));
 const designDark = () => parseDesign(read("../../DESIGN.dark.md"));
 const hasDifference = (report, fragment) => report.differences.some((difference) => difference.includes(fragment));
+const FORBIDDEN_COMPAT_REEXPORTS = new Set(["DecorativeGlyph", "MiniIcon", "engineIcon"]);
+// Parses every export form (declarations, brace clauses, star re-exports, default) so a boundary
+// guard cannot pass vacuously when a module switches export syntax.
+function exportedSymbols(source) {
+  const starReexports = [...source.matchAll(/^\s*export\s+\*\s*(?:as\s+[\w$]+\s*)?from\s*["']([^"']+)["']/gm)].map((match) => match[1]);
+  const exported = [];
+  const referenced = [];
+  for (const match of source.matchAll(/^\s*export\s*\{([^}]*)\}/gm)) {
+    for (const raw of match[1].split(",")) {
+      const spec = raw.trim().replace(/^type\s+/, "");
+      if (!spec) continue;
+      const parts = spec.split(/\s+as\s+/).map((part) => part.trim());
+      referenced.push(...parts);
+      exported.push(parts[parts.length - 1]);
+    }
+  }
+  for (const match of source.matchAll(/^\s*export\s+(?:async\s+)?(?:function|const|let|var|class|interface|type|enum)\s+([\w$]+)/gm)) {
+    exported.push(match[1]);
+  }
+  if (/^\s*export\s+default\b/m.test(source)) exported.push("default");
+  return { starReexports, exported: [...new Set(exported)], referenced };
+}
+function exportBoundaryViolations(source, expected) {
+  const { starReexports, exported, referenced } = exportedSymbols(source);
+  const violations = [];
+  for (const specifier of starReexports) {
+    violations.push(`export * from "${specifier}" is a star re-export`);
+  }
+  for (const name of referenced) {
+    if (FORBIDDEN_COMPAT_REEXPORTS.has(name)) {
+      violations.push(`re-exports forbidden symbol ${name}`);
+    }
+  }
+  const expectedNames = [...expected].sort();
+  const actualNames = [...exported].sort();
+  if (JSON.stringify(actualNames) !== JSON.stringify(expectedNames)) {
+    violations.push(`exported symbols are [${actualNames.join(", ")}], expected [${expectedNames.join(", ")}]`);
+  }
+  return violations;
+}
 const reportWith = ({
   config = manifest(),
   theme = loadTheme(config.theme),
@@ -58,6 +98,31 @@ const reportWith = ({
   source = sources(),
   rawColorExemptPaths = PIXEL_ART_RAW_COLOR_EXEMPT,
 } = {}) => checkDesignContract({ theme, designLight: designLight(), designDark: dark, sources: source, rawColorExemptPaths });
+const parseHexColor = (hex) => {
+  assert.match(hex, /^#[0-9a-f]{6}([0-9a-f]{2})?$/i, `invalid color ${hex}`);
+  const channel = (start) => parseInt(hex.slice(start, start + 2), 16);
+  return { r: channel(1), g: channel(3), b: channel(5), a: hex.length === 9 ? channel(7) / 255 : 1 };
+};
+const compositeOver = (foreground, background) => {
+  const top = parseHexColor(foreground);
+  const bottom = parseHexColor(background);
+  assert.equal(bottom.a, 1, `background ${background} must be opaque`);
+  const blend = (near, far) => Math.round(near * top.a + far * (1 - top.a));
+  return { r: blend(top.r, bottom.r), g: blend(top.g, bottom.g), b: blend(top.b, bottom.b), a: 1 };
+};
+const relativeLuminance = ({ r, g, b }) => {
+  const linear = (value) => {
+    const channel = value / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  };
+  return linear(r) * 0.2126 + linear(g) * 0.7152 + linear(b) * 0.0722;
+};
+const contrastRatio = (foreground, background) => {
+  assert.equal(foreground.a, 1, `contrast foreground must be opaque, got alpha ${foreground.a}`);
+  assert.equal(background.a, 1, `contrast background must be opaque, got alpha ${background.a}`);
+  const values = [relativeLuminance(foreground), relativeLuminance(background)].sort((a, b) => a - b);
+  return (values[1] + 0.05) / (values[0] + 0.05);
+};
 
 function checkManifest(config) {
   assert.equal(config.appearance, "dark", "nsh.json appearance must start dark");
@@ -145,14 +210,6 @@ test("the system-only appearance and a different configured theme are checked", 
 
 test("rendered Settings and ReadinessHull status and update-error badges meet normal-text contrast in both themes", () => {
   const theme = loadTheme(manifest().theme);
-  const luminance = (hex) => {
-    assert.match(hex, /^#[0-9a-f]{6}$/i);
-    const channels = hex.slice(1).match(/../g).map((part) => {
-      const value = parseInt(part, 16) / 255;
-      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-    });
-    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
-  };
   for (const path of ["src/components/HubSettingsView.tsx", "src/components/ReadinessHull.tsx"]) {
     const source = sourceByPath(path).text;
     for (const id of ["hub-state", "update-error"]) {
@@ -163,12 +220,43 @@ test("rendered Settings and ReadinessHull status and update-error badges meet no
       assert.ok(background && foreground, `missing token for ${id} in ${path}`);
       for (const appearance of ["light", "dark"]) {
         const colors = theme.cssVars[appearance];
-        const values = [luminance(colors[foreground]), luminance(colors[background])].sort((a, b) => a - b);
-        const ratio = (values[1] + 0.05) / (values[0] + 0.05);
+        const ratio = contrastRatio(parseHexColor(colors[foreground]), parseHexColor(colors[background]));
         assert.ok(ratio >= 4.5, `${id} ${path} ${appearance}: ${ratio.toFixed(2)}:1`);
       }
     }
   }
+});
+
+test("every text token meets WCAG AA normal-text contrast on every surface in both themes", () => {
+  const theme = loadTheme(manifest().theme);
+  const foregrounds = ["ink", "ink-dim", "ink-faint"];
+  const solidBackgrounds = ["canvas-bg", "chrome-bg", "surface", "surface-raised", "surface-hover", "code-bg", "bubble"];
+  const compositedBackgrounds = ["zone-bg", "zone-local"];
+  for (const appearance of ["light", "dark"]) {
+    const colors = theme.cssVars[appearance];
+    for (const foreground of foregrounds) {
+      const foregroundColor = parseHexColor(colors[foreground]);
+      for (const background of solidBackgrounds) {
+        const ratio = contrastRatio(foregroundColor, parseHexColor(colors[background]));
+        assert.ok(ratio >= 4.5, `${appearance} ${foreground} on ${background}: ${ratio.toFixed(2)}:1`);
+      }
+      for (const background of compositedBackgrounds) {
+        const ratio = contrastRatio(foregroundColor, compositeOver(colors[background], colors["canvas-bg"]));
+        assert.ok(ratio >= 4.5, `${appearance} ${foreground} on ${background} over canvas-bg: ${ratio.toFixed(2)}:1`);
+      }
+    }
+  }
+});
+
+test("contrastRatio rejects translucent colors instead of silently ignoring alpha", () => {
+  assert.throws(
+    () => contrastRatio(parseHexColor("#ffffff80"), parseHexColor("#000000")),
+    /contrast foreground must be opaque/,
+  );
+  assert.throws(
+    () => contrastRatio(parseHexColor("#ffffff"), parseHexColor("#ffffff80")),
+    /contrast background must be opaque/,
+  );
 });
 
 test("a drifted value, an unknown token and a raw color are differences", () => {
@@ -189,7 +277,7 @@ test("the Obsidian Carbon dark palette and paired light tokens match OD-D", () =
     "canvas-bg": "#090a0d", "chrome-bg": "#0d0e12", surface: "#121318",
     "surface-raised": "#171920", "surface-hover": "#1f222b", "code-bg": "#0e1015",
     edge: "#22252d", "edge-strong": "#313540", ink: "#f2f4f7",
-    "ink-dim": "#b4b9c4", "ink-faint": "#767c8a", accent: "#a9d5ff",
+    "ink-dim": "#b4b9c4", "ink-faint": "#858b9a", accent: "#a9d5ff",
     "primary-ink": "#0c1829", "zone-bg": "#101116e0", "zone-local": "#14161cf0",
     warn: "#ffcb93", danger: "#ff9c9c", focus: "#ffcb91", positive: "#90e1c5",
   };
@@ -332,4 +420,52 @@ test("the three hierarchy scalars are referenced by OnboardingView and fail clos
   }));
   const report = reportWith({ source });
   assert.ok(hasDifference(report, "runtime token --text-title is not named by a class"));
+});
+
+test("component modules keep a one-way boundary: primitives import only nsh, switcher never imports onboarding, onboarding drops compat re-exports", () => {
+  const importSpecifiers = (path) => {
+    const matches = [...sourceByPath(path).text.matchAll(/^\s*import(?:\s+[^;]*?\sfrom)?\s+["']([^"']+)["']/gm)];
+    assert.ok(matches.length > 0, `${path} must declare imports`);
+    return matches.map((match) => match[1]);
+  };
+
+  const primitives = importSpecifiers("src/components/ui-primitives.tsx");
+  for (const specifier of primitives) {
+    assert.ok(
+      specifier === "nsh" || specifier === "nsh/base",
+      `ui-primitives.tsx must import only nsh or nsh/base, found ${specifier}`,
+    );
+  }
+
+  const switcher = importSpecifiers("src/components/EngineSwitcher.tsx");
+  assert.ok(!switcher.includes("./OnboardingView"), "EngineSwitcher.tsx must not import ./OnboardingView");
+  assert.ok(switcher.includes("./ui-primitives"), "EngineSwitcher.tsx must import ./ui-primitives");
+  assert.ok(switcher.includes("../agents-hub-engine"), "EngineSwitcher.tsx must import ../agents-hub-engine");
+
+  for (const [path, expected] of [
+    ["src/components/OnboardingView.tsx", ["onboardingSceneState", "OnboardingView"]],
+    ["src/components/EngineSwitcher.tsx", ["EngineSwitcher"]],
+  ]) {
+    const violations = exportBoundaryViolations(sourceByPath(path).text, expected);
+    assert.deepEqual(violations, [], `${path} export boundary violated: ${violations.join("; ")}`);
+  }
+});
+
+test("the export-boundary guard catches synthetic star and compat re-exports", () => {
+  const expected = ["onboardingSceneState", "OnboardingView"];
+  const clean = "export function onboardingSceneState() {}\nexport function OnboardingView() {}\n";
+  assert.deepEqual(exportBoundaryViolations(clean, expected), []);
+
+  const star = exportBoundaryViolations(`${clean}export * from "./ui-primitives";\n`, expected);
+  assert.equal(star.length, 1, `star re-export must be rejected: ${star.join("; ")}`);
+  assert.ok(star[0].includes('export * from "./ui-primitives"'));
+
+  const compat = exportBoundaryViolations(`${clean}export { DecorativeGlyph } from "./ui-primitives";\n`, expected);
+  assert.ok(compat.some((v) => v.includes("DecorativeGlyph")), `compat re-export must be rejected: ${compat.join("; ")}`);
+
+  const alias = exportBoundaryViolations(`${clean}export { MiniIcon as Icon } from "./ui-primitives";\n`, expected);
+  assert.ok(alias.some((v) => v.includes("MiniIcon")), `aliased compat re-export must be rejected: ${alias.join("; ")}`);
+
+  const extra = exportBoundaryViolations(`${clean}export function engineIcon() {}\n`, expected);
+  assert.ok(extra.some((v) => v.includes("engineIcon")), `unexpected export must be rejected: ${extra.join("; ")}`);
 });

@@ -12,7 +12,7 @@ colors:
   bubble: "#1b1f29"
   edge: "#22252d"
   edge-strong: "#313540"
-  ink-faint: "#767c8a"
+  ink-faint: "#858b9a"
   ink-dim: "#b4b9c4"
   ink: "#f2f4f7"
   accent: "#a9d5ff"
@@ -213,7 +213,7 @@ Token values are defined in the frontmatter `colors:` map. The design roles map 
 | selected badge / bubble | `#1b1f29` | `bubble` |
 | hairline border | `#22252d` | `edge` |
 | strong border | `#313540` | `edge-strong` |
-| quiet metadata | `#767c8a` | `ink-faint` |
+| quiet metadata | `#858b9a` | `ink-faint` |
 | secondary text | `#b4b9c4` | `ink-dim` |
 | primary text | `#f2f4f7` | `ink` |
 | highlight-only theme blue | `#a9d5ff` | `accent` |

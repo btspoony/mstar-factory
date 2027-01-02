@@ -11,7 +11,8 @@ import {
   type AgentsHubEngineClient,
   type AgentsHubRuntimeView,
 } from "./agents-hub-engine";
-import { createEngineFlow, type FactoryJourney, type FactoryJourneyViewModel } from "./engine-flow";
+import * as agentsHubEngine from "./agents-hub-engine";
+import { createEngineFlow, type EngineChoiceState, type FactoryJourney, type FactoryJourneyViewModel } from "./engine-flow";
 
 const CLAUDE: AgentsHubRuntimeView = { handle: `rt_${"a".repeat(32)}`, entry: "claude" };
 const CODEX: AgentsHubRuntimeView = { handle: `rt_${"b".repeat(32)}`, entry: "codex" };
@@ -181,6 +182,44 @@ test("the engine descriptor never exposes an internal library name", () => {
   });
   const engine = createAgentsHubEngine({ client: fakeClient({ discover: async () => discovery() }).client });
   expect(engine.descriptor).toEqual(AGENTS_HUB_ENGINE_DESCRIPTOR);
+});
+
+test("shared engine state display mapping keeps glyph, tone, status copy and scenario ready hint", () => {
+  const module = agentsHubEngine as unknown as Record<string, unknown>;
+  const status = module.ENGINE_STATUS as Readonly<Record<EngineChoiceState, string>> | undefined;
+  const expectedStatus = {
+    ready: "已就绪",
+    pending: "待检测",
+    checking: "检查中",
+    auth_unavailable: "需登录",
+    untrusted: "未通过信任",
+    probe_failed: "探测失败",
+  } as const;
+  const states = Object.keys(expectedStatus) as EngineChoiceState[];
+  expect(status).toEqual(expectedStatus);
+  expect(typeof module.engineStateDisplay).toBe("function");
+  const display = module.engineStateDisplay as (
+    state: EngineChoiceState,
+    hints?: Partial<Record<EngineChoiceState, string>>,
+  ) => { readonly glyph: string; readonly tone: string; readonly text: string; readonly hint: string };
+  const expectedDisplay = {
+    ready: { glyph: "✓", tone: "text-positive" },
+    pending: { glyph: "○", tone: "text-ink-dim" },
+    checking: { glyph: "⋯", tone: "text-accent" },
+    auth_unavailable: { glyph: "!", tone: "text-warn" },
+    untrusted: { glyph: "■", tone: "text-danger" },
+    probe_failed: { glyph: "×", tone: "text-danger" },
+  } as const;
+  for (const state of states) {
+    const node = display(state);
+    expect(node.glyph).toBe(expectedDisplay[state].glyph);
+    expect(node.tone).toBe(expectedDisplay[state].tone);
+    expect(node.text).toBe(status![state]);
+    expect(node.text).toBe(expectedStatus[state]);
+    expect(typeof node.hint === "string" && node.hint.length > 0).toBe(true);
+  }
+  expect(display("ready").hint).toBe("保存成功后，下次启动将直接进入工厂。");
+  expect(display("ready", { ready: "确认应用后，将使用这个驱动引擎。" }).hint).toBe("确认应用后，将使用这个驱动引擎。");
 });
 
 test("start lists every discovered engine with official names and probes curated-priority engines", async () => {

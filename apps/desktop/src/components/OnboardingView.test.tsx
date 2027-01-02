@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import { AGENT_CATALOG } from "../agents-hub-catalog";
-import { engineIcon, onboardingSceneState } from "./OnboardingView";
+import { engineIcon } from "../agents-hub-engine";
+import { onboardingSceneState } from "./OnboardingView";
 
 const PROBE = "../../probes/onboarding/App.tsx";
 const DESKTOP = { platform: "macos", width: 800, height: 700 } as const;
@@ -292,6 +293,7 @@ test("scanning keeps one status message and one indicator", async () => {
   ).toEqual(["正在扫描本机驱动引擎"]);
   expect(app.shows("id:scanning-row")).toBe(false);
   expect(app.shows("id:onboarding-scanning")).toBe(true);
+  expect(app.accessibility("id:onboarding-scanning")).toBeNull();
   expect(app.accessibility("text:⋯")).toBeNull();
   await app.press("id:probe-multi-mixed");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });

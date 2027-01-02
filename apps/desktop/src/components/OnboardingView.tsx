@@ -1,5 +1,4 @@
 import {
-  Canvas,
   Clipboard,
   Scroll,
   Text,
@@ -7,20 +6,27 @@ import {
   announce,
   effect,
   signal,
-  token,
   untracked,
 } from "nsh";
 import { Button } from "nsh/base";
-import { AgentsHub } from "agents-hub";
-import type { HarnessIconView } from "agents-hub";
 import { BrandMark } from "./BrandMark";
 import { FactoryScene } from "./FactoryScene";
-import { cachedPath, DecorativeGlyph, MiniIcon } from "./ui-primitives";
-// EngineSwitcher.tsx still imports these from here; drop the compat re-export once it
-// points at ./ui-primitives directly.
-export { DecorativeGlyph, MiniIcon };
-import { agentByEntry, agentName } from "../agents-hub-catalog";
-import { PERSISTENCE_ERROR, PERSISTENCE_GUIDE_TITLE } from "../agents-hub-engine";
+import {
+  DecorativeGlyph,
+  EngineBadgeMark,
+  FOCUS_RING,
+  GRID_CELL,
+  GRID_PLACEHOLDER,
+  MiniIcon,
+  pairRows,
+} from "./ui-primitives";
+import { agentByEntry } from "../agents-hub-catalog";
+import {
+  PERSISTENCE_ERROR,
+  PERSISTENCE_GUIDE_TITLE,
+  engineIcon,
+  engineStateDisplay,
+} from "../agents-hub-engine";
 import type {
   EngineChoiceState,
   EngineFlow,
@@ -43,36 +49,11 @@ import {
 
 const ONBOARDING_PANEL = "bg-chrome-bg";
 const ONBOARDING_LIST = "bg-surface";
-const ONBOARDING_FOCUS = "focus-visible:ring-2 focus-visible:ring-focus";
-// Explicit basis-0 keeps both cells of a two-column row strictly equal regardless of content.
-const GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
-// Matches the card box so the odd trailing cell shares the two-column width exactly.
-const ONBOARDING_GRID_PLACEHOLDER = "min-h-[64px] min-w-0 rounded-(--radius-sm) border border-edge-strong px-2 py-2";
 
 const STAGES: readonly { readonly index: 0 | 1; readonly label: string }[] = [
   { index: 0, label: "选择驱动引擎" },
   { index: 1, label: "就绪" },
 ];
-
-const ENGINE_PILL: Readonly<
-  Record<EngineChoiceState, { readonly glyph: string; readonly tone: string }>
-> = {
-  ready: { glyph: "✓", tone: "text-positive" },
-  pending: { glyph: "○", tone: "text-ink-dim" },
-  checking: { glyph: "⋯", tone: "text-accent" },
-  auth_unavailable: { glyph: "!", tone: "text-warn" },
-  untrusted: { glyph: "■", tone: "text-danger" },
-  probe_failed: { glyph: "×", tone: "text-danger" },
-};
-
-const STATE_HINT: Readonly<Record<EngineChoiceState, string>> = {
-  ready: "保存成功后，下次启动将直接进入工厂。",
-  pending: "已排队，将在当前检查完成后开始。",
-  checking: "正在检查本机连接和授权状态……",
-  auth_unavailable: "在终端完成登录后重新检查。",
-  untrusted: "在终端核对入口来源和文件权限后重新检查。",
-  probe_failed: "暂时无法确认运行状态，请检查后可重新检查。",
-};
 
 const COPY_ALERT: Readonly<Partial<Record<GuideCopyResult, string>>> = {
   unconfirmed: COPY_UNCONFIRMED_LABEL,
@@ -95,86 +76,6 @@ export function onboardingSceneState(
 
 function transportLabelOf(entry: string): string {
   return agentByEntry(entry)?.transportLabel ?? "";
-}
-
-function monogram(name: string): string {
-  const words = name.match(/[A-Za-z0-9]+/g) ?? [];
-  const first = words[0] ?? "?";
-  return (words.length >= 2 ? first[0] + words[1][0] : first.slice(0, 2)).toUpperCase();
-}
-
-/** Official agents-hub icon, or a deterministic monogram when the harness ships none. */
-export function engineIcon(entry: string): HarnessIconView {
-  const name = agentName(entry);
-  const icon = AgentsHub.harnessIconOrFallback(entry, name);
-  if (icon.kind === "official" && icon.paths.length > 0) return icon;
-  return { ...icon, initials: icon.initials?.trim() || monogram(name) };
-}
-
-interface IconViewBox {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-}
-
-function parseIconViewBox(viewBox: string): IconViewBox {
-  const parts = viewBox.trim().split(/[\s,]+/).map(Number);
-  if (parts.length === 4 && parts.every(Number.isFinite) && parts[2] > 0 && parts[3] > 0) {
-    return { x: parts[0], y: parts[1], width: parts[2], height: parts[3] };
-  }
-  return { x: 0, y: 0, width: 24, height: 24 };
-}
-
-/** Monochrome token-only engine icon from official agents-hub 0.7.0 assets. */
-export function EngineBadgeMark(props: {
-  readonly entry: string;
-  readonly size?: number;
-  readonly tone?: "accent" | "ink-dim";
-}) {
-  const size = props.size ?? 20;
-  const icon = engineIcon(props.entry);
-  const viewBox = parseIconViewBox(icon.viewBox);
-  return (
-    <Canvas
-      testID={`engine-mark-${props.entry}`}
-      accessibilityElementsHidden
-      style={{ width: size, height: size, pointerEvents: "none" }}
-      draw={(cx, box) => {
-        const color = token(props.tone ?? "ink-dim");
-        cx.save();
-        cx.fillStyle = color;
-        cx.strokeStyle = color;
-        cx.lineCap = "round";
-        cx.lineJoin = "round";
-        if (icon.paths.length === 0) {
-          cx.font = `600 ${Math.round(size * 0.42)}px sans-serif`;
-          cx.textAlign = "center";
-          cx.textBaseline = "middle";
-          cx.fillText(icon.initials ?? "?", box.width / 2, box.height / 2);
-        } else {
-          cx.scale(box.width / viewBox.width, box.height / viewBox.height);
-          cx.translate(-viewBox.x, -viewBox.y);
-          for (const glyph of icon.paths) {
-            const p = cachedPath(glyph.d);
-            if (glyph.stroke) {
-              cx.lineWidth = glyph.strokeWidth ?? 1.5;
-              cx.stroke(p);
-            } else {
-              cx.fill(p, glyph.fillRule);
-            }
-          }
-        }
-        cx.restore();
-      }}
-    />
-  );
-}
-
-function pairRows<T>(items: readonly T[]): T[][] {
-  const rows: T[][] = [];
-  for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
-  return rows;
 }
 
 interface OnboardingViewProps {
@@ -267,7 +168,7 @@ export function OnboardingView(props: OnboardingViewProps) {
         testID="onboarding-rescan"
         accessibilityLabel={action.label}
         onPress={action.run}
-        class={`min-h-9 shrink-0 flex-row items-center justify-center gap-1.5 rounded-(--radius-xs) px-2 py-1 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
+        class={`min-h-9 shrink-0 flex-row items-center justify-center gap-1.5 rounded-(--radius-xs) px-2 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
       >
         <MiniIcon name="scan" />
         <Text class="text-(length:--text-label) text-ink-dim">{action.label}</Text>
@@ -309,7 +210,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                     hitSlop={5}
                     accessibilityLabel={COPY_COMMAND_ACCESSIBLE_LABEL}
                     onPress={() => copy(step, index)}
-                    class={`min-h-8 flex-row items-center justify-center gap-1 rounded-(--radius-sm) px-2.5 py-1 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
+                    class={`min-h-8 flex-row items-center justify-center gap-1 rounded-(--radius-sm) px-2.5 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
                   >
                     <MiniIcon name="copy" tone={feedback === "copied" ? "ink" : "ink-dim"} />
                     <Text
@@ -341,7 +242,7 @@ export function OnboardingView(props: OnboardingViewProps) {
             disabled={guide.action.busy}
             busy={guide.action.busy}
             onPress={guide.action.run}
-            class={`min-h-9 self-start flex-row items-center justify-center gap-1.5 rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
+            class={`min-h-9 self-start flex-row items-center justify-center gap-1.5 rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1 disabled:opacity-40 ${FOCUS_RING}`}
           >
             <MiniIcon name="scan" tone="ink" />
             <Text class="text-(length:--text-label) font-semibold text-ink">
@@ -372,7 +273,7 @@ export function OnboardingView(props: OnboardingViewProps) {
   );
 
   const engineCard = (choice: FactoryEngineChoice) => {
-    const pill = ENGINE_PILL[choice.state];
+    const pill = engineStateDisplay(choice.state);
     const protocol = transportLabelOf(choice.id);
     return (
       <Button
@@ -383,12 +284,12 @@ export function OnboardingView(props: OnboardingViewProps) {
         accessibilityState={{ selected: choice.selected }}
         onPress={choice.select}
         style={GRID_CELL}
-        class={`min-h-[64px] min-w-0 flex-col justify-center gap-1 rounded-(--radius-sm) border px-2 py-2 ${ONBOARDING_FOCUS} ${
+        class={`min-h-[64px] min-w-0 flex-col justify-center gap-1 rounded-(--radius-sm) border px-2 py-2 ${FOCUS_RING} ${
           choice.selected ? "border-accent bg-bubble" : "border-edge-strong bg-surface-raised"
         }`}
       >
         <View class="min-w-0 flex-row items-center gap-1.5">
-          <EngineBadgeMark entry={choice.id} size={20} tone={choice.selected ? "accent" : "ink-dim"} />
+          <EngineBadgeMark entry={choice.id} icon={engineIcon(choice.id)} size={20} tone={choice.selected ? "accent" : "ink-dim"} />
           <Text
             style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
             class={`min-w-0 flex-1 text-(length:--text-ui) font-semibold ${choice.selected ? "text-accent" : "text-ink"}`}
@@ -439,7 +340,7 @@ export function OnboardingView(props: OnboardingViewProps) {
       class="min-h-[64px] min-w-0 flex-col justify-center gap-1 rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2 py-2"
     >
       <View class="min-w-0 flex-row items-center gap-1.5">
-        <EngineBadgeMark entry={item.id} size={20} />
+        <EngineBadgeMark entry={item.id} icon={engineIcon(item.id)} size={20} />
         <Text
           class="min-w-0 flex-1 text-(length:--text-ui) font-semibold text-ink"
         >
@@ -489,7 +390,7 @@ export function OnboardingView(props: OnboardingViewProps) {
               {row.length === 1 ? (
                 index === rows.length - 1 && withCatalogToggle
                   ? catalogToggle("cell")
-                  : <View class={ONBOARDING_GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} />
+                  : <View class={GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} />
               ) : null}
             </View>
           ))}
@@ -513,7 +414,7 @@ export function OnboardingView(props: OnboardingViewProps) {
         accessibilityLabel={`查看全部 26 个支持列表，${open ? "收起" : "展开"}`}
         onPress={() => catalogOpen.set(!open)}
         style={mode === "cell" ? GRID_CELL : undefined}
-        class={`${box} flex-row items-center justify-center ${ONBOARDING_FOCUS}`}
+        class={`${box} flex-row items-center justify-center ${FOCUS_RING}`}
       >
         {mode === "full" ? <MiniIcon name="catalog" /> : null}
         <Text
@@ -542,7 +443,7 @@ export function OnboardingView(props: OnboardingViewProps) {
     return (
       <View testID="onboarding-detail" class="gap-1">
         <View class="min-w-0 flex-row items-center gap-2">
-          <EngineBadgeMark entry={choice.id} size={20} tone="accent" />
+          <EngineBadgeMark entry={choice.id} icon={engineIcon(choice.id)} size={20} tone="accent" />
           <Text
             testID="onboarding-selected"
             class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
@@ -742,11 +643,11 @@ export function OnboardingView(props: OnboardingViewProps) {
               {selectedSummary("已保留本次选择。保存成功后才能进入工厂。")}
             </View>
           ) : recoveryGuide() !== null ? (
-            selectedSummary(STATE_HINT[selectedChoice()!.state])
+            selectedSummary(engineStateDisplay(selectedChoice()!.state).hint)
           ) : current().guide !== null ? (
             guideBody(current().guide!)
           ) : selectedChoice() !== null ? (
-            selectedSummary(STATE_HINT[selectedChoice()!.state])
+            selectedSummary(engineStateDisplay(selectedChoice()!.state).hint)
           ) : current().choices.length > 0 ? (
             idleGuidance()
           ) : null}
@@ -774,7 +675,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                     testID="onboarding-stop"
                     accessibilityLabel={current().secondaryAction!.label}
                     onPress={current().secondaryAction!.run}
-                    class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-2.5 py-1 ${ONBOARDING_FOCUS}`}
+                    class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-2.5 py-1 ${FOCUS_RING}`}
                   >
                     <Text class="text-(length:--text-label) text-ink-dim">{current().secondaryAction!.label}</Text>
                   </Button>
@@ -798,7 +699,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                 accessibilityLabel={current().primaryAction!.label}
                 disabled={current().primaryAction!.enabled === false}
                 onPress={current().primaryAction!.run}
-                class={`min-h-10 w-full items-center justify-center rounded-(--radius-sm) px-4 py-1.5 ${ONBOARDING_FOCUS} ${
+                class={`min-h-10 w-full items-center justify-center rounded-(--radius-sm) px-4 py-1.5 ${FOCUS_RING} ${
                   current().primaryAction!.enabled === false
                     ? "border border-edge-strong bg-surface-hover"
                     : "bg-accent"
@@ -818,7 +719,7 @@ export function OnboardingView(props: OnboardingViewProps) {
       </View>
       <View testID="onboarding-list" class={`min-h-0 min-w-0 flex-1 flex-col ${ONBOARDING_LIST}`}>
         {current().busy ? (
-          <View testID="onboarding-scanning" class="flex-1 items-center justify-center px-4">
+          <View testID="onboarding-scanning" accessibilityElementsHidden class="flex-1 items-center justify-center px-4">
             <DecorativeGlyph
               glyph="⋯"
               testID="onboarding-scanning-glyph"
@@ -851,7 +752,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                           accessibilityLabel={`${item.label}，${item.transportLabel}`}
                           class="flex-row items-start gap-2 rounded-(--radius-sm) border border-edge bg-surface-raised px-3 py-2"
                         >
-                          <EngineBadgeMark entry={item.id} size={20} />
+                          <EngineBadgeMark entry={item.id} icon={engineIcon(item.id)} size={20} />
                           <View class="min-w-0 flex-1 gap-0.5">
                             <Text
                               style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
@@ -906,7 +807,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                     {pairRows(current().curated).map((row) => (
                       <View class="flex-row gap-2">
                         {row.map((item) => curatedCard(item))}
-                        {row.length === 1 ? <View class={ONBOARDING_GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} /> : null}
+                        {row.length === 1 ? <View class={GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} /> : null}
                       </View>
                     ))}
                   </View>
