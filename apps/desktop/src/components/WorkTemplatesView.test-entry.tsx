@@ -29,7 +29,11 @@ const assistantName = signal(DEFAULT_ASSISTANT_NAME);
 const mindcoreConnected = signal(false);
 const changeEngineCount = signal(0);
 const openModelCount = signal(0);
-const openFullCount = signal(0);
+const openMemoryCount = signal(0);
+const consoleShortcutState = signal<"pending" | "registered" | "unavailable">("registered");
+const petShortcutState = signal<"pending" | "registered" | "unavailable">("registered");
+const consoleShortcutRetryCount = signal(0);
+const petShortcutRetryCount = signal(0);
 const renamedLog = signal("none");
 const detailMode = signal(false);
 const engineCatalogEnabled = signal(false);
@@ -148,6 +152,16 @@ const PROBE_BUTTONS: readonly {
     label: "实时目录",
     onPress: () => engineCatalogEnabled.set(!engineCatalogEnabled()),
   },
+  {
+    testID: "probe-console-shortcut-unavailable",
+    label: "控失",
+    onPress: () => consoleShortcutState.set("unavailable"),
+  },
+  {
+    testID: "probe-pet-shortcut-unavailable",
+    label: "宠失",
+    onPress: () => petShortcutState.set("unavailable"),
+  },
 ];
 
 mount(() => (
@@ -175,10 +189,13 @@ mount(() => (
           <Text class={PROBE_TEXT}>详情开关</Text>
         </Button>
         <Text class={PROBE_OUTPUT}>
-          {`engine:${changeEngineCount()}|model:${openModelCount()}|full:${openFullCount()}`}
+          {`engine:${changeEngineCount()}|model:${openModelCount()}|memory:${openMemoryCount()}`}
         </Text>
         <Text class={PROBE_OUTPUT}>
           {`pet:${petToggleCount()}|login:${loginToggleCount()}|checks:${checkCount()}|withdraw:${withdrawCount()}|measured:${measuredHeight()}|updater:${updaterState().status}`}
+        </Text>
+        <Text class={PROBE_OUTPUT}>
+          {`shortcut:console=${consoleShortcutState()}|pet=${petShortcutState()}|consoleRetry:${consoleShortcutRetryCount()}|petRetry:${petShortcutRetryCount()}`}
         </Text>
       </View>
 
@@ -266,7 +283,11 @@ mount(() => (
           }}
           onChangeEngine={() => changeEngineCount.set(changeEngineCount() + 1)}
           onOpenModel={() => openModelCount.set(openModelCount() + 1)}
-          onOpenFullSettings={() => openFullCount.set(openFullCount() + 1)}
+          onOpenMemory={() => openMemoryCount.set(openMemoryCount() + 1)}
+          consoleShortcutState={consoleShortcutState()}
+          petShortcutState={petShortcutState()}
+          onRetryConsoleShortcut={() => consoleShortcutRetryCount.set(consoleShortcutRetryCount() + 1)}
+          onRetryPetShortcut={() => petShortcutRetryCount.set(petShortcutRetryCount() + 1)}
         />
       ) : (
         <HubSettingsView
@@ -282,7 +303,7 @@ mount(() => (
           }}
           onChangeEngine={() => changeEngineCount.set(changeEngineCount() + 1)}
           onOpenModel={() => openModelCount.set(openModelCount() + 1)}
-          onOpenFullSettings={() => openFullCount.set(openFullCount() + 1)}
+          onOpenMemory={() => openMemoryCount.set(openMemoryCount() + 1)}
         />
       )}
     </View>

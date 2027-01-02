@@ -27,6 +27,8 @@ const schedule: Schedule = (fire, ms) => {
 /** One global-shortcut registration with its own reactive state. */
 export function createShortcutRegistration() {
   const state = signal<ShortcutState>("pending");
+  let generation = 0;
+  let cancelTimer: (() => void) | null = null;
   return {
     state: state as Accessor<ShortcutState>,
     /** Asks the system for `keystroke` and records the answer: `registered`
@@ -39,18 +41,27 @@ export function createShortcutRegistration() {
         settleMs = REGISTER_SETTLE_MS,
         schedule: settle = schedule,
       } = options;
+      generation += 1;
+      const mine = generation;
+      cancelTimer?.();
+      cancelTimer = null;
       untracked(() => state.set("pending"));
-      const cancel = settle(() => state.set("unavailable"), settleMs);
+      const cancel = settle(() => {
+        if (mine !== generation) return;
+        cancelTimer = null;
+        state.set("unavailable");
+      }, settleMs);
+      cancelTimer = cancel;
+      const answer = (taken: boolean) => {
+        if (mine !== generation) return;
+        // Also runs after the timeout fired: the answer is still the truth.
+        cancel();
+        cancelTimer = null;
+        state.set(taken ? "registered" : "unavailable");
+      };
       register(keystroke, onPress)
-        .then((taken) => {
-          // Also runs after the timeout fired: the answer is still the truth.
-          cancel();
-          state.set(taken ? "registered" : "unavailable");
-        })
-        .catch(() => {
-          cancel();
-          state.set("unavailable");
-        });
+        .then(answer)
+        .catch(() => answer(false));
     },
   };
 }

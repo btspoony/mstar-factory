@@ -41,7 +41,7 @@ import {
   type StoredModelPreference,
   type StoredPreferences,
 } from "./src/preferences";
-import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
+import { createShortcutRegistration, registerShortcut, shortcutState } from "./src/shortcut";
 import {
   currentSingleProcessHub,
   holdSingleProcessHub,
@@ -58,7 +58,6 @@ const PET_SHORTCUT = "mod+alt+p";
 const login = createLoginControl(Application);
 const petShortcut = createShortcutRegistration();
 
-const settingsOpen = signal(false);
 const petVisible = signal(true);
 
 // First-run onboarding owns an engine flow; saved preferences enter the console directly.
@@ -77,6 +76,10 @@ const initialContent = computed(() =>
   startupView(prefs()) === "console" ? CONSOLE_CONTENT : ONBOARDING_CONTENT,
 );
 const liveHub = signal<SingleProcessHub | null>(null);
+const hubRetrySeq = signal(0);
+function retryHub() {
+  hubRetrySeq.set(hubRetrySeq() + 1);
+}
 const assistantName = signal(DEFAULT_ASSISTANT_NAME);
 const petJumpSeq = signal(0);
 const petCue = signal<PetCue>({ kind: "idle", label: PET_CUE_LABELS.idle });
@@ -371,7 +374,6 @@ function applyJourney() {
   const flow = engineFlow();
   if (flow === null) return;
   const next = flow.state();
-  if (next.finished && !journey()?.finished) settingsOpen.set(false);
   journey.set(next);
 }
 
@@ -468,6 +470,7 @@ function Shell() {
     if (!consoleReady()) return;
     const engineId = appliedEngineId();
     if (engineId === null) return;
+    hubRetrySeq();
     const releaseHub = holdSingleProcessHub({
       ...(effectiveDataDir ? { dataDir: effectiveDataDir } : {}),
       // NSH 0.12.0 gives headless `nsh test` a temp `process.dataDir`, which would make
@@ -600,8 +603,11 @@ mount(() => {
               onWithdrawUpdate: () => void appUpdater().withdraw(),
             }}
             onToggleLogin={login.toggle}
-            settingsOpen={settingsOpen}
-            onToggleSettings={() => settingsOpen.set(!settingsOpen())}
+            onRetryHub={retryHub}
+            consoleShortcutState={shortcutState}
+            petShortcutState={petShortcut.state}
+            onRetryConsoleShortcut={() => registerShortcut(CONSOLE_SHORTCUT, openConsole)}
+            onRetryPetShortcut={() => petShortcut.register(PET_SHORTCUT, togglePet)}
             engineName={engineLabel()}
             catalogTier={appliedCatalogTier()}
             modelSelection={prefs()?.model ?? null}

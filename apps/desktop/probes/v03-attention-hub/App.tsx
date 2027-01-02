@@ -150,8 +150,8 @@ function renderPrimaryView() {
         onOpenModel={() =>
           probe.composerStatus.set("预览模式：模型抽屉需连接真实宿主。")
         }
-        onOpenFullSettings={() =>
-          probe.composerStatus.set("预览模式：系统与更新设置需连接真实宿主。")
+        onOpenMemory={() =>
+          probe.composerStatus.set("预览模式：项目记忆需连接真实宿主。")
         }
         mindcoreLiveConnected
       />

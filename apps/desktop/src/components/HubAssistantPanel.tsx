@@ -144,6 +144,7 @@ export interface HubAssistantPanelProps {
   readonly highlightedL2Id?: string | null;
   readonly quickChips?: readonly string[];
   readonly detailMode?: boolean;
+  readonly connectionState?: "online" | "degraded" | "offline";
   readonly focusComposerSeq?: number;
   readonly hint?: { readonly kind: "info" | "ok" | "warn"; readonly icon: string; readonly text: string };
   readonly timeline?: readonly HubTimelineItem[];
@@ -213,6 +214,12 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
   const composerFocused = signal(false);
   let composerInput: InputRef | null = null;
   let lastFocusSeq = untracked(() => props.focusComposerSeq ?? 0);
+  const connectionDot = () => {
+    const connection = props.connectionState ?? "online";
+    if (connection === "online") return { class: "bg-positive", label: "在线" };
+    if (connection === "degraded") return { class: "bg-warn", label: "部分功能受限" };
+    return { class: "bg-danger", label: "未连接" };
+  };
 
   const focusComposer = () => {
     composerInput?.focus();
@@ -814,8 +821,9 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
                 {props.assistantName}
               </Text>
               <View
-                accessibilityLabel="在线"
-                class="h-1.5 w-1.5 rounded-(--radius-full) bg-positive"
+                testID="assistant-connection-dot"
+                accessibilityLabel={connectionDot().label}
+                class={`h-1.5 w-1.5 rounded-(--radius-full) ${connectionDot().class}`}
               />
               <Button
                 testID="assistant-rename-trigger"

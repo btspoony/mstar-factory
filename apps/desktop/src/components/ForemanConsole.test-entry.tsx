@@ -542,6 +542,7 @@ function createFakeHub(options?: {
   readonly withMultiRepoLaunch?: boolean;
   readonly withL2LoopSnapshot?: boolean;
   readonly l2LoopScenario?: "deferred-retry" | "view-fail-delivered" | "same-card-deferred" | "stale-persist-view" | "overlap-persist";
+  readonly failWhenReady?: boolean;
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -762,10 +763,13 @@ function createFakeHub(options?: {
   const hubBase: SingleProcessHub = {
     bus,
     store: null as unknown as SingleProcessHub["store"],
-    episodes: null,
+    episodes: {} as SingleProcessHub["episodes"],
     reasoner: null,
     activeWork: () => working.size,
-    whenReady: async () => {},
+    whenReady:
+      options?.failWhenReady === true
+        ? () => Promise.reject(new Error("SINGLE_PROCESS_HUB_OPEN_FAILED"))
+        : async () => {},
     turnActive: () => working.size > 0,
     drain: async () => {},
     resume: async () => {},
@@ -1695,8 +1699,12 @@ const portsWithOpenUrl = buildTestPorts(true);
 const portsWithoutOpenUrl = buildTestPorts(false);
 
 let savedHub: SingleProcessHub | null = null;
-const settingsOpen = signal(false);
 const petVisible = signal(true);
+const hubRetryCount = signal(0);
+const consoleShortcutState = signal<"pending" | "registered" | "unavailable">("registered");
+const petShortcutState = signal<"pending" | "registered" | "unavailable">("registered");
+const consoleShortcutRetryCount = signal(0);
+const petShortcutRetryCount = signal(0);
 
 const consoleEngineName = signal("Claude Code");
 const switcherOpen = signal(false);
@@ -1810,8 +1818,13 @@ const HARNESS_BUTTONS: readonly {
       (liveHub() as unknown as { emitTestSceneEvent?: (event: SceneEventIR) => void } | null)?.emitTestSceneEvent?.({ id: `se-deliver-${Date.now()}`, kind: "deliverable_ready", occurredAtMs: Date.now() });
     },
   },
+  { testID: "harness-hub-fail", label: "坏", onPress: () => { liveHub.set(createFakeHub({ failWhenReady: true })); } },
+  { testID: "harness-hub-ready", label: "好", onPress: () => { savedHub = null; liveHub.set(createFakeHub()); } },
+  { testID: "harness-alert-clear", label: "清", onPress: () => engineAlert.set(null) },
   { testID: "harness-alert-missing", label: "失", onPress: () => engineAlert.set("引擎不可用 reason=missing") },
   { testID: "harness-alert-untrusted", label: "信", onPress: () => engineAlert.set("引擎不可用 reason=untrusted") },
+  { testID: "harness-shortcut-unavailable", label: "键失", onPress: () => { consoleShortcutState.set("unavailable"); petShortcutState.set("unavailable"); } },
+  { testID: "harness-shortcut-registered", label: "键好", onPress: () => { consoleShortcutState.set("registered"); petShortcutState.set("registered"); } },
   { testID: "harness-inject-refusal", label: "限", onPress: () => latestRefusal.set({ code: "RATE_LIMITED", retryable: true, message: "上游服务限流，可稍后重试" }) },
   { testID: "harness-inject-refusal-dispatched", label: "派", onPress: () => latestRefusal.set({ code: "RATE_LIMITED", retryable: true, promptDispatched: true, message: "上游限流但提示已派发" }) },
   { testID: "harness-inject-refusal-nonretryable-rl", label: "停", onPress: () => latestRefusal.set({ code: "RATE_LIMITED", retryable: false, message: "上游限流暂不可自动重试" }) },
@@ -1856,8 +1869,11 @@ function mountConsole(fullCapture: boolean, withV08Theme = false) {
         onRenameAssistant={(next) => assistantName.set(next)}
         engineName={consoleEngineName()}
         modelSummary={describeModelPreference(modelSelection(), consoleEngineName())}
-        settingsOpen={settingsOpen}
-        onToggleSettings={() => settingsOpen.set(!settingsOpen())}
+        onRetryHub={() => hubRetryCount.set(hubRetryCount() + 1)}
+        consoleShortcutState={consoleShortcutState}
+        petShortcutState={petShortcutState}
+        onRetryConsoleShortcut={() => consoleShortcutRetryCount.set(consoleShortcutRetryCount() + 1)}
+        onRetryPetShortcut={() => petShortcutRetryCount.set(petShortcutRetryCount() + 1)}
         catalogTier="catalog"
         modelSelection={modelSelection()}
         onSelectModel={(pref) => modelSelection.set(pref)}
@@ -1946,6 +1962,13 @@ function mountConsole(fullCapture: boolean, withV08Theme = false) {
         class="text-(length:--text-label) text-ink-faint"
       >
         {`${consoleSendLog().length}|${consoleSendLog().join(",")}`}
+      </Text>
+      <Text
+        testID="probe-hub-retry-log"
+        style={{ position: "absolute", left: 240, bottom: 88, opacity: 0, pointerEvents: "none" }}
+        class="text-(length:--text-label) text-ink-faint"
+      >
+        {`hubRetry:${hubRetryCount()} consoleRetry:${consoleShortcutRetryCount()} petRetry:${petShortcutRetryCount()} consoleState:${consoleShortcutState()} petState:${petShortcutState()}`}
       </Text>
       <Text
         testID="probe-steer-log"

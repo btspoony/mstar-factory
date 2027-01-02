@@ -7,6 +7,8 @@ import {
   type HubGateEventLine,
   type L2DecisionCardItem,
 } from "../console-state-v3";
+import type { LoginState } from "../login";
+import type { UpdaterState } from "../updater";
 import { ContextHandoffModal } from "./ContextHandoffModal";
 import {
   HubAssistantPanel,
@@ -184,6 +186,22 @@ const followTarget = signal("none");
 const settingsOpen = signal(false);
 const hcLabelSyncEnabled = signal<boolean | undefined>(undefined);
 const hcLabelSyncCalls = signal("none");
+const connectionState = signal<"online" | "degraded" | "offline">("online");
+const login = signal<LoginState>("off");
+const petVisible = signal(true);
+const idleUpdater = signal<UpdaterState>({
+  status: "idle",
+  lock: null,
+  updateVersion: null,
+  received: null,
+  total: null,
+  code: null,
+  reason: null,
+  rollback: null,
+  recovery: null,
+  recoveryCode: null,
+  recoveryReason: null,
+});
 
 const PROBE_TEXT = "text-(length:--text-label) text-ink-faint";
 
@@ -292,6 +310,15 @@ mount(() => (
         <Button testID="probe-settings-toggle" onPress={() => settingsOpen.set(!settingsOpen())}>
           <Text class="text-(length:--text-label) text-ink">set</Text>
         </Button>
+        <Button testID="probe-connection-online" onPress={() => connectionState.set("online")}>
+          <Text class="text-(length:--text-label) text-ink">on</Text>
+        </Button>
+        <Button testID="probe-connection-degraded" onPress={() => connectionState.set("degraded")}>
+          <Text class="text-(length:--text-label) text-ink">dg</Text>
+        </Button>
+        <Button testID="probe-connection-offline" onPress={() => connectionState.set("offline")}>
+          <Text class="text-(length:--text-label) text-ink">off</Text>
+        </Button>
       </View>
 
       {settingsOpen() ? (
@@ -303,7 +330,20 @@ mount(() => (
           onRenameAssistant={(next) => assistantName.set(next)}
           onChangeEngine={() => {}}
           onOpenModel={() => {}}
-          onOpenFullSettings={() => {}}
+          onOpenMemory={() => settingsOpened.set(settingsOpened() + 1)}
+          login={login}
+          updater={{
+            updater: idleUpdater,
+            onCheckUpdate: () => {},
+            onDownloadUpdate: () => {},
+            onRestartToUpdate: () => {},
+            onSettleUpdate: () => {},
+            onWithdrawUpdate: () => {},
+          }}
+          onToggleLogin={() => login.set(login() === "off" ? "on" : "off")}
+          petVisible={petVisible()}
+          onTogglePet={() => petVisible.set(!petVisible())}
+          onMeasureContent={() => {}}
           hcLabelSyncEnabled={hcLabelSyncEnabled()}
           onChangeHcLabelSync={(enabled) => {
             hcLabelSyncEnabled.set(enabled);
@@ -313,6 +353,7 @@ mount(() => (
       ) : (
       <HubAssistantPanel
         assistantName={assistantName()}
+        connectionState={connectionState()}
         engineLabel="OMP (oh-my-pi) · 默认"
         gateEvents={GATE_EVENTS}
         l1Messages={l1Messages()}

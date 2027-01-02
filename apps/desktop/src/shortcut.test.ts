@@ -46,6 +46,71 @@ test("reports a timeout, then adopts a late answer and clears its timer", async 
   expect(cancelled).toBe(true);
 });
 
+test("a late older registration never overwrites the latest state and its timer is cancelled", async () => {
+  const reg = createShortcutRegistration();
+  let fireOld = () => {};
+  let cancelOldCalls = 0;
+  let resolveOld = (_value: boolean) => {};
+  const old = new Promise<boolean>((resolve) => {
+    resolveOld = resolve;
+  });
+  reg.register("mod+alt+m", noop, {
+    register: () => old,
+    schedule: (onSettle) => {
+      fireOld = onSettle;
+      return () => {
+        cancelOldCalls += 1;
+      };
+    },
+  });
+  reg.register("mod+alt+m", noop, {
+    register: () => Promise.resolve(true),
+    schedule: () => () => {},
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(reg.state()).toBe("registered");
+  expect(cancelOldCalls).toBeGreaterThanOrEqual(1);
+
+  fireOld();
+  expect(reg.state()).toBe("registered");
+  resolveOld(false);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(reg.state()).toBe("registered");
+});
+
+test("a timed-out registration does not overwrite a successful retry", async () => {
+  const reg = createShortcutRegistration();
+  let fireFirst = () => {};
+  let resolveFirst = (_value: boolean) => {};
+  const first = new Promise<boolean>((resolve) => {
+    resolveFirst = resolve;
+  });
+  reg.register("mod+alt+m", noop, {
+    register: () => first,
+    schedule: (onSettle) => {
+      fireFirst = onSettle;
+      return () => {};
+    },
+  });
+  fireFirst();
+  expect(reg.state()).toBe("unavailable");
+
+  reg.register("mod+alt+m", noop, {
+    register: () => Promise.resolve(true),
+    schedule: () => () => {},
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(reg.state()).toBe("registered");
+
+  resolveFirst(false);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(reg.state()).toBe("registered");
+});
+
 test("keeps two registrations' states independent", async () => {
   const consoleReg = createShortcutRegistration();
   const petReg = createShortcutRegistration();

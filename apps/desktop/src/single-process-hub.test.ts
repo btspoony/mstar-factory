@@ -43,6 +43,7 @@ import {
   listTrackedDispatches,
   readOutboxFromCursor,
   upsertTrackedDispatch,
+  type AttentionGate,
   type HubInboxEvent,
 } from "../../../packages/hub/src/hub-events.ts";
 import type { SceneEventIR } from "../../../packages/hub/src/scene-ir.ts";
@@ -304,6 +305,25 @@ function fakeFactoryExec(overrides: FactoryExecOverrides = {}) {
 
 async function settle(): Promise<void> {
   for (let step = 0; step < 100; step += 1) await Promise.resolve();
+}
+
+async function expectRejectedMount(
+  promise: Promise<void>,
+  code: string,
+  secret: string,
+  rawPath: string,
+): Promise<void> {
+  let error: unknown = null;
+  try {
+    await promise;
+  } catch (caught) {
+    error = caught;
+  }
+  expect(error instanceof Error).toBe(true);
+  const message = (error as Error).message;
+  expect(message).toBe(code);
+  expect(message).not.toContain(secret);
+  expect(message).not.toContain(rawPath);
 }
 
 async function waitFor(predicate: () => boolean): Promise<void> {
@@ -1040,11 +1060,21 @@ test("whenReady settles for both mounts and createFactory refuses an unmounted h
   const original = console.error;
   console.error = () => {};
   try {
+    const secret = `sk-${"O".repeat(24)}`;
     const rejected = createSingleProcessHub({
-      openDb: () => Promise.reject(new Error("open refused")),
+      openDb: () => Promise.reject(new Error(`open refused /fixture/secret/path ${secret}`)),
       target: TARGET,
     });
-    await rejected.whenReady();
+    let openError: unknown = null;
+    try {
+      await rejected.whenReady();
+    } catch (error) {
+      openError = error;
+    }
+    expect(openError instanceof Error).toBe(true);
+    expect((openError as Error).message).toBe("SINGLE_PROCESS_HUB_OPEN_FAILED");
+    expect((openError as Error).message).not.toContain(secret);
+    expect((openError as Error).message).not.toContain("/fixture/secret/path");
     expect(await rejected.createFactory("Fixture")).toBeNull();
     expect(rejected.listFactories()).toEqual([]);
     await rejected.dispose();
@@ -1058,6 +1088,101 @@ test("whenReady settles for both mounts and createFactory refuses an unmounted h
   expect(await mountedHub.createFactory("Fixture")).not.toBeNull();
   expect(mountedHub.listFactories()).toHaveLength(1);
   await mountedHub.dispose();
+});
+
+test("fatal store, brain and mount failures reject whenReady with redacted codes", async () => {
+  const secret = `sk-${"F".repeat(24)}`;
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const openHub = createSingleProcessHub({
+      openDb: () => Promise.reject(new Error(`store open refused /fixture/store ${secret}`)),
+      target: TARGET,
+    });
+    await expectRejectedMount(openHub.whenReady(), "SINGLE_PROCESS_HUB_OPEN_FAILED", secret, "/fixture/store");
+    await openHub.dispose();
+
+    const originalOpen = AgentsHub.open;
+    AgentsHub.open = async () => {
+      throw new Error(`brain open refused /fixture/brain ${secret}`);
+    };
+    try {
+      const brainDb = memoryDb();
+      const brainHub = createSingleProcessHub({ openDb: async () => brainDb.db, target: TARGET });
+      await expectRejectedMount(brainHub.whenReady(), "SINGLE_PROCESS_HUB_BRAIN_FAILED", secret, "/fixture/brain");
+      await brainHub.dispose();
+    } finally {
+      AgentsHub.open = originalOpen;
+    }
+
+    const mountDb: LeaseDb = {
+      path: ":memory:",
+      connection: {
+        exec: () => {},
+        prepare: () => {
+          throw new Error(`mount refused /fixture/mount ${secret}`);
+        },
+        get isTransaction() {
+          return false;
+        },
+        close: () => {},
+      },
+      close: () => {},
+    };
+    const mountHub = createSingleProcessHub({
+      openDb: async () => mountDb,
+      brain: fakeBrain().port,
+      target: TARGET,
+    });
+    await expectRejectedMount(mountHub.whenReady(), "SINGLE_PROCESS_HUB_MOUNT_FAILED", secret, "/fixture/mount");
+    await mountHub.dispose();
+  } finally {
+    console.error = original;
+  }
+});
+
+test("holdSingleProcessHub drops a failed hub, disposes it, and recovers on retry", async () => {
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const disposeCalls: number[] = [];
+    const gate: AttentionGate = {
+      ingest: () => ({ tier: "L1", disposition: "queued", dedupeKey: "d", reason: "fake" }),
+      readyToFlush: () => false,
+      flush: () => {
+        disposeCalls.push(1);
+        return { flushedAt: 0, l0Projections: [], l1Feed: [], l2Interrupts: [], suppressedCount: 0 };
+      },
+      pendingCount: () => 0,
+      stats: () => ({ received: 0, l0: 0, l1: 0, l2: 0, suppressed: 0, coalesced: 0, modelCalls: 0 }),
+    };
+    const releaseFailed = holdSingleProcessHub({
+      openDb: () => Promise.reject(new Error("open refused")),
+      attentionGate: gate,
+      target: TARGET,
+    });
+    await settle();
+    try {
+      expect(currentSingleProcessHub()).toBeNull();
+      expect(disposeCalls.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      releaseFailed();
+      await settle();
+    }
+    expect(currentSingleProcessHub()).toBeNull();
+
+    const { db } = memoryDb();
+    const releaseRecovered = holdOn(db);
+    await settle();
+    const recovered = currentSingleProcessHub();
+    expect(recovered).not.toBeNull();
+    expect(recovered?.episodes).not.toBeNull();
+    releaseRecovered();
+    await settle();
+    expect(currentSingleProcessHub()).toBeNull();
+  } finally {
+    console.error = original;
+  }
 });
 
 test("a completed human turn emits foreman.turn and clears turnActive", async () => {
