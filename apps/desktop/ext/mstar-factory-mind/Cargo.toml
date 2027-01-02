@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-agents-hub = { version = "0.7.1", default-features = false, features = ["claude", "codex", "omp-structured-shot"] }
+agents-hub = { version = "0.7.3", default-features = false, features = ["claude", "codex", "omp-structured-shot"] }
 async-trait = "0.1"
 mindcore-cli = { version = "0.7.0", features = ["deliberation"] }
 mindcore-runtime = { version = "0.7.0", default-features = false, features = ["spoke", "deliberation"] }
