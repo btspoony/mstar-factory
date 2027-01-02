@@ -219,6 +219,10 @@ impl FactoryExec {
         off(move || watch::start_outbox_watch(&request_json)).await
     }
 
+    /// Starts a recursive watcher on existing `notes`, `evidence` and `runs` subdirectories of
+    /// `harnessPath` (an absolute directory) or of an attached `repoHandle`'s `<mount>/.mstar`,
+    /// ignoring dotfiles and `*.tmp` and coalescing events into a bounded `maxBuffer` queue.
+    /// Answers `{ watchId, kind: "mstar", watchedSubdirs }`.
     pub async fn start_mstar_watch(request_json: String) -> String {
         off(move || watch::start_mstar_watch(&request_json)).await
     }
