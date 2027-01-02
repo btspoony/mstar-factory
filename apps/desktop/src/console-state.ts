@@ -294,7 +294,7 @@ export function factoryRefusalText(code: string): string {
     case "PATH_OUTSIDE_ANCHOR":
       return "路径不在允许的工作区内";
     case "WORKTREE_NOT_OWNED":
-      return "该工作树不属于当前工厂，操作已取消";
+      return "该工作树不属于当前项目，操作已取消";
     case "WORKTREE_EXISTS":
       return "该工作树已存在，请直接打开";
     case "WORKTREE_REMOVE_FAILED":

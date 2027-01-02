@@ -250,6 +250,7 @@ import {
   renderTeamDivisionGuidance,
   type WorkTemplate,
 } from "./work-templates";
+import { DEFAULT_ASSISTANT_NAME, normalizeAssistantName } from "./console-state-copy";
 
 interface MindcoreReasoningRequest {
   readonly kind: "pure_reasoning" | "structured_shot";
@@ -388,6 +389,8 @@ interface SingleProcessHubOptions {
   readonly mcpBinaryPath?: string;
   /** Readiness wait seam for initial interactive delivery; defaults to a real timer. */
   readonly readinessWait?: (ms: number) => Promise<void>;
+  /** Resolves the current assistant persona name; defaults to `"小星"`. */
+  readonly assistantName?: () => string;
 }
 
 export type ActorIdentityView = ActorIdentity;
@@ -835,19 +838,23 @@ const heldRuntime = new Set<LiveHub>();
 /** Module-local suffix so two messages sent in the same millisecond get distinct turn ids. */
 let turnCounter = 0;
 
-/** The hub-level chief assistant's dual-protocol prompt: mstar-intent + OpenUI + v0.4 小星 semantics. */
-export const HUB_CHIEF_SYSTEM_PROMPT = [
-  INTENT_PROTOCOL_INSTRUCTION,
-  "",
-  OPENUI_SYSTEM_PREFIX,
-  "",
-  "你是小星（v0.4）——Hub 级常驻总助理，不隶属于任何工厂，可直接回答进度、协调与决策问题。",
-  "Factory work is executed by interactive `hc --keep` `orche` sessions in separate terminals/worktrees that safely handle shell/git/tests/PR; never refuse a dispatch because it contains shell/test/commit wording.",
-  "When emitting a dispatch intent, `cell_id` MUST be one of the factory ids or names listed under `### Factories` (never `main`); it selects the target factory, not a worktree cell.",
-  "Mention the target factory name in the task when dispatching so the user-facing intent names the right factory.",
-  'Reply naturally and concisely; never append mechanical repeated tags such as "已整理成大白话".',
-  "L2 decision cards are zero-preselection. Never auto-open URLs.",
-].join("\n");
+/** The hub-level chief assistant's dual-protocol prompt: mstar-intent + OpenUI + v0.4 persona semantics. */
+export function hubChiefSystemPrompt(assistantName: string): string {
+  return [
+    INTENT_PROTOCOL_INSTRUCTION,
+    "",
+    OPENUI_SYSTEM_PREFIX,
+    "",
+    `你是${assistantName}（v0.4）——Hub 级常驻总助理，不隶属于任何项目，可直接回答进度、协调与决策问题。`,
+    "Factory work is executed by interactive `hc --keep` `orche` sessions in separate terminals/worktrees that safely handle shell/git/tests/PR; never refuse a dispatch because it contains shell/test/commit wording.",
+    "When emitting a dispatch intent, `cell_id` MUST be one of the factory ids or names listed under `### Factories` (never `main`); it selects the target factory, not a worktree cell.",
+    "Mention the target factory name in the task when dispatching so the user-facing intent names the right factory.",
+    'Reply naturally and concisely; never append mechanical repeated tags such as "已整理成大白话".',
+    "L2 decision cards are zero-preselection. Never auto-open URLs.",
+  ].join("\n");
+}
+
+export const HUB_CHIEF_SYSTEM_PROMPT = hubChiefSystemPrompt(DEFAULT_ASSISTANT_NAME);
 
 const CHIEF_HISTORY_LIMIT = 20;
 const CHIEF_RECALL_MAX_BYTES = 8_192;
@@ -1417,8 +1424,9 @@ function buildChiefPrompt(
   speaker: string,
   actors: readonly SceneActorIR[] = [],
   live: ChiefLiveFacts | null = null,
+  assistantName: string = DEFAULT_ASSISTANT_NAME,
 ): string {
-  const parts = [HUB_CHIEF_SYSTEM_PROMPT];
+  const parts = [hubChiefSystemPrompt(assistantName)];
   // Memory, recent history and the current input share one byte budget with honest truncation.
   let inputBudget = CHIEF_PROMPT_INPUT_MAX_BYTES;
   let speakerLine = `${speaker}: ${text}`;
@@ -1857,6 +1865,8 @@ function stripIntentBlocks(text: string): string {
 
 function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const target = options.target;
+  const resolveAssistantName = (): string =>
+    normalizeAssistantName(options.assistantName?.() ?? "") ?? DEFAULT_ASSISTANT_NAME;
   if (target === undefined) throw new Error("SINGLE_PROCESS_HUB_TARGET_REQUIRED");
   const openDb = options.openDb ?? openHubStore;
   const now = options.now ?? Date.now;
@@ -4436,7 +4446,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
               const names = boundCandidates
                 .map((repo) => repo.displayName || repo.repoHandle)
                 .join("、");
-              dispatchFailureMessage = `当前工厂挂载了多个仓库（${names}），请在指令中明确指定目标仓库后再派活。`;
+              dispatchFailureMessage = `当前项目挂载了多个仓库（${names}），请在指令中明确指定目标仓库后再派活。`;
               return fail("INVALID_INPUT");
             }
           } else if (boundCandidates.length === 1) {
@@ -5027,7 +5037,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         appendForeman(
           dispatched.ok
             ? replyText
-            : (dispatched.message ?? `派活失败（${dispatched.code}），任务未送达。`),
+            : (dispatched.message ?? "派活失败，任务未送达。"),
         );
       } catch (cause) {
         appendForeman(replyText);
@@ -5148,6 +5158,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         mode === "event" ? "事件" : "用户",
         rosterActors,
         liveFacts,
+        resolveAssistantName(),
       );
       const controller = new AbortController();
       chiefAbort = controller;
@@ -6193,7 +6204,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             if (bridge === null) {
               viewFailure = {
                 code: "MSTAR_VIEW_DECIDE_FAILED",
-                message: "该工厂未绑定可用仓库，无法回写 MStar View",
+                message: "该项目未绑定可用仓库，无法回写 MStar View",
               };
             } else {
               const decided = await bridge.decide(
@@ -6210,7 +6221,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
                 }),
               );
               if (!decided.ok) {
-                viewFailure = { code: decided.code, message: decided.message };
+                viewFailure = { code: decided.code, message: "看板回写失败，请稍后重试" };
               } else {
                 activeMeta = { ...activeMeta, viewSettled: true };
                 decisionMetadata.set(decisionId, activeMeta);
@@ -6223,7 +6234,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
               acknowledged: true,
               deliveredToOrche: activeMeta.deliveredToOrche,
               deliveryCode: viewFailure.code,
-              message: `已落账；MStar View 回写失败（${viewFailure.code}）：${redact(viewFailure.message)}；未向工头发送回流消息`,
+              message: `已落账；看板回写失败：${redact(viewFailure.message)}；未向工头发送回流消息`,
             };
           }
         }
@@ -6417,7 +6428,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           deliveryMessage = `已落账并送达 @${redact(identity.alias)}`;
         } else {
           deliveryCode = sent.ok ? "IO_FAILED" : sent.code;
-          deliveryMessage = `已落账；发送到 @${redact(identity.alias)} 暂缓（${deliveryCode}），可稍后重试`;
+          deliveryMessage = `已落账；发送到 @${redact(identity.alias)} 暂缓，可稍后重试`;
         }
       }
       return {
@@ -6563,7 +6574,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         if (entry.role === "human") humanSequence = entry.sequence;
       }
       return {
-        factoryName: "小星",
+        factoryName: resolveAssistantName(),
         entries,
         turn: { inFlight: chiefInFlight, humanSequence },
       };

@@ -6,18 +6,7 @@ import {
   type PetSkinRenderer,
   type PetThemeConfig,
 } from "./pet-skin";
-
-// Mirrored locally so `probes/pet-overlay` (whose standalone nsh.json does not
-// alias `node:crypto` imported by `console-state-v3.ts`) stays self-contained.
-const DEFAULT_ASSISTANT_NAME = "小星";
-const MAX_ASSISTANT_NAME_LENGTH = 12;
-
-function normalizePetPersonaName(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return null;
-  const clamped = trimmed.slice(0, MAX_ASSISTANT_NAME_LENGTH).trim();
-  return clamped.length === 0 ? null : clamped;
-}
+import { DEFAULT_ASSISTANT_NAME, normalizeAssistantName } from "../console-state-copy";
 
 export interface PetActivity {
   readonly mode: "idle" | "working" | "needs-attention";
@@ -48,7 +37,7 @@ interface PetDockProps {
  * console on a press (the runtime delivers a press that never moved). */
 export function PetDock(props: PetDockProps) {
   const name = () =>
-    normalizePetPersonaName(props.assistantName ?? props.activity?.assistantName ?? "") ??
+    normalizeAssistantName(props.assistantName ?? props.activity?.assistantName ?? "") ??
     DEFAULT_ASSISTANT_NAME;
   const isPending = () =>
     props.activity?.mode === "needs-attention" && props.activity.count > 0;

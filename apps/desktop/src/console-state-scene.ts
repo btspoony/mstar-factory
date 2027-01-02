@@ -103,9 +103,9 @@ function actorStateFromTerminalState(state: string | null | undefined, takingOve
 function actorRole(node: CanvasNodeItem): SceneActorRole {
   if (node.kind === "orche") return "orche";
   const label = node.roleLabel.toLowerCase();
-  if (label.includes("orche") || label.includes("foreman") || label.includes("总管")) return "orche";
-  if (label.includes("pm") || label.includes("研发") || label.includes("开发")) return "pm";
-  if (label.includes("mgr") || label.includes("管理") || label.includes("核验")) return "mgr";
+  if (label.includes("orche") || label.includes("foreman") || label.includes("总管") || label.includes("工头")) return "orche";
+  if (label.includes("pm") || label.includes("研发") || label.includes("开发") || label.includes("项目经理")) return "pm";
+  if (label.includes("mgr") || label.includes("管理") || label.includes("核验") || label.includes("验证管家")) return "mgr";
   if (label.includes("external")) return "external";
   return "drt";
 }

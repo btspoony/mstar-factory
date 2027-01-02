@@ -26,9 +26,9 @@ interface CoreRoleCardDefinition {
 
 export const CORE_ROLE_CARD_DEFS: readonly CoreRoleCardDefinition[] = [
   { id: "foreman", sessionRole: "orche", label: "工头", summary: "Factory orchestrator" },
-  { id: "pm", sessionRole: "pm", label: "研发", summary: "Delivery & implementation lead" },
-  { id: "mgr", sessionRole: "mgr", label: "管理", summary: "Audit & portfolio manager" },
-  { id: "drt", sessionRole: "drt", label: "专家", summary: "Direct specialist executor" },
+  { id: "pm", sessionRole: "pm", label: "项目经理", summary: "Delivery & implementation lead" },
+  { id: "mgr", sessionRole: "mgr", label: "验证管家", summary: "Audit & portfolio manager" },
+  { id: "drt", sessionRole: "drt", label: "执行席位", summary: "Direct specialist executor" },
 ];
 
 export const CANONICAL_LEAF_ROLES = [

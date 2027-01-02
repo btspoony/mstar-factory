@@ -28,9 +28,13 @@ import {
   type OpenUIBoardOutcome,
   type OpenUIFallbackOutcome,
 } from "./openui/parser";
+import {
+  DEFAULT_ASSISTANT_NAME,
+  MAX_ASSISTANT_NAME_LENGTH,
+  normalizeAssistantName,
+} from "./console-state-copy";
 
-export const DEFAULT_ASSISTANT_NAME = "小星";
-export const MAX_ASSISTANT_NAME_LENGTH = 12;
+export { DEFAULT_ASSISTANT_NAME, MAX_ASSISTANT_NAME_LENGTH, normalizeAssistantName };
 
 export const HARNESS_ENGINE_OPTIONS = [
   "OMP (oh-my-pi)",
@@ -54,16 +58,16 @@ export interface TaskRoutingRow {
 }
 
 export const TASK_ROUTING_ROWS: readonly TaskRoutingRow[] = [
-  { task: "小修", target: "专家" },
-  { task: "标准功能", target: "研发 + 管理" },
-  { task: "大型迭代", target: "研发 + 管理" },
-  { task: "调研与审计", target: "管理" },
+  { task: "小修", target: "执行席位" },
+  { task: "标准功能", target: "项目经理 + 验证管家" },
+  { task: "大型迭代", target: "项目经理 + 验证管家" },
+  { task: "调研与审计", target: "验证管家" },
 ];
 
 const DEFAULT_ROLE_CARDS: readonly RoleCardConfig[] = [
   {
     id: "foreman",
-    title: "Foreman（工厂总管）",
+    title: "Foreman（工头 · 全局调度）",
     badge: "全局调度",
     harness: "OMP (oh-my-pi)",
     model: "default-high",
@@ -71,7 +75,7 @@ const DEFAULT_ROLE_CARDS: readonly RoleCardConfig[] = [
   },
   {
     id: "pm",
-    title: "研发（pm · 交付主线）",
+    title: "项目经理（pm · 交付主线）",
     badge: "标准交付",
     harness: "OMP (oh-my-pi)",
     model: "default-high",
@@ -79,7 +83,7 @@ const DEFAULT_ROLE_CARDS: readonly RoleCardConfig[] = [
   },
   {
     id: "mgr",
-    title: "管理（mgr · 验证与巡检）",
+    title: "验证管家（mgr · 验证与巡检）",
     badge: "独立核验",
     harness: "Claude Code",
     model: "claude-sonnet-4",
@@ -87,7 +91,7 @@ const DEFAULT_ROLE_CARDS: readonly RoleCardConfig[] = [
   },
   {
     id: "drt",
-    title: "专家（drt · 专项直达与角色覆写）",
+    title: "执行席位（drt · 专项直达与角色覆写）",
     badge: "专项直达",
     harness: "Codex",
     model: "gpt-5-codex",
@@ -129,15 +133,6 @@ export function createDefaultWorkTemplateSnapshot(): WorkTemplateSnapshot {
     importedFiles: [],
     dirtyCount: 0,
   };
-}
-
-/** Trims input, rejects empty strings, and clamps to `MAX_ASSISTANT_NAME_LENGTH`. */
-export function normalizeAssistantName(raw: string): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return null;
-  const clamped = trimmed.slice(0, MAX_ASSISTANT_NAME_LENGTH).trim();
-  return clamped.length === 0 ? null : clamped;
 }
 
 /**
@@ -755,13 +750,13 @@ export function projectL2Cards(
         tone,
         badge: blocked ? "L2 待拍板 · 阻塞升级" : "L2 待拍板 · 告警确认",
         title: `${factoryName}：有一件事等你拿主意`,
-        action: "确认如何处理该工厂告警",
+        action: "确认如何处理该项目告警",
         target: factoryName,
         scope: `告警编号 ${alarm.alarmId} · 不自动修改仓库文件`,
         risk: blocked
           ? "若未核查阻塞原因就继续运行，可能导致后续任务再次受阻"
           : "确认已知悉仅关闭提醒，不会自动执行修复动作",
-        reversible: "可随时重新查看记录并在 Herdr 中接管现场",
+        reversible: "可随时重新查看记录并在团队终端中接管现场",
         options,
         selectedOptionId,
         resolvedOptionId,
@@ -887,20 +882,23 @@ function receiptDetail(record: Record<string, unknown>): string | null {
  * Honest dispatch / launch receipt formatting: never claims the peer received the task
  * unless SendResult / first_message verification or an explicit sent flag confirms it.
  */
-export function formatDispatchReceipt(result: unknown, isTemplateRun?: boolean): DispatchReceiptView {
+export function formatDispatchReceipt(
+  result: unknown,
+  isTemplateRun?: boolean,
+  assistantName: string = DEFAULT_ASSISTANT_NAME,
+): DispatchReceiptView {
   if (result === null || typeof result !== "object" || Array.isArray(result)) {
     return { kind: "failed", title: "派活失败", text: "未返回有效的派活回执，请检查目标状态后重试。" };
   }
   const record = result as Record<string, unknown>;
   const detail = receiptDetail(record);
   const code = typeof record.code === "string" && record.code.trim() !== "" ? record.code : undefined;
-  const codeSuffix = code !== undefined ? `（${code}）` : "";
 
   if (record.status === "admitted" || record.status === "duplicate") {
     return {
       kind: "pending",
       title: "指令已受理",
-      text: "已提交给小星排队处理，尚未收到目标执行回执，不代表已送达终端。",
+      text: `已提交给${assistantName}排队处理，尚未收到目标执行回执，不代表已送达终端。`,
     };
   }
   if (record.status === "busy") {
@@ -938,7 +936,7 @@ export function formatDispatchReceipt(result: unknown, isTemplateRun?: boolean):
     return {
       kind: "failed",
       title: "派活失败",
-      text: detail !== null ? `派活未完成：${detail}${codeSuffix}` : `派活未完成${codeSuffix}，请稍后重试。`,
+      text: detail !== null ? `派活未完成：${detail}` : "派活未完成，请稍后重试。",
       ...(code !== undefined ? { code } : {}),
     };
   }
@@ -967,7 +965,7 @@ export function formatDispatchReceipt(result: unknown, isTemplateRun?: boolean):
   }
   if (record.dispatched === true) {
     if (typeof record.sendResult === "object" && record.sendResult !== null) {
-      const nested = formatDispatchReceipt(record.sendResult, false);
+      const nested = formatDispatchReceipt(record.sendResult, false, assistantName);
       if (nested.kind !== "success") return nested;
     }
     const address = typeof record.workerAddress === "string" && record.workerAddress.trim() !== ""

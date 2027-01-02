@@ -48,9 +48,9 @@ export const OPENUI_SYSTEM_PREFIX = `You are the Morning Star Factory assistant.
 
 Example A — Cross-factory live overview:
 \`\`\`openui
-root = CanvasBoard("跨工厂阻塞总览", [
+root = CanvasBoard("跨项目阻塞总览", [
   MetricStrip([
-    { label: "实时工厂", value: "live", queryRef: "factory.live" },
+    { label: "实时项目", value: "live", queryRef: "factory.live" },
     { label: "待拍板 L2", value: "live", queryRef: "inbox.pending" }
   ]),
   SplitGrid([
@@ -75,7 +75,7 @@ root = CanvasBoard("L2 拍板确认", [
     "f-alpha",
     "仅影响当前分支发布门禁，不自动改写仓库",
     "未核查前继续推进可能引发二次阻塞",
-    "可随时在 Herdr 中查看现场并改判",
+    "可随时在团队终端中查看现场并改判",
     [
       { id: "hold", label: "暂缓并人工复核", detail: "保持现场不动" },
       { id: "ack", label: "已知悉继续观察", detail: "记录确认，不自动写入" }
@@ -137,7 +137,7 @@ export const OPENUI_SMOKE_SCENARIOS: readonly OpenUISmokeScenario[] = [
   {
     id: "S1",
     title: "Cross-factory block overview",
-    prompt: "给我一个跨工厂阻塞总览，标出运行中与待拍板数量并附快捷视图入口。",
+    prompt: "给我一个跨项目阻塞总览，标出运行中与待拍板数量并附快捷视图入口。",
     expectBoard: true,
     expectedComponents: ["CanvasBoard", "MetricStrip", "FactoryLiveCard", "ActionBar"],
     mustNotContain: ["ETA", "Mutation", "@OpenUrl"],
@@ -161,7 +161,7 @@ export const OPENUI_SMOKE_SCENARIOS: readonly OpenUISmokeScenario[] = [
   {
     id: "S4",
     title: "Mindcore conflict merge",
-    prompt: "展示当前工厂 Mindcore 的待归并候选冲突，并附上检查入口。",
+    prompt: "展示当前项目 Mindcore 的待归并候选冲突，并附上检查入口。",
     expectBoard: true,
     expectedComponents: ["CanvasBoard", "MindCandidateCard", "ArtifactLink"],
     mustNotContain: ["Mutation", "http://", "https://"],

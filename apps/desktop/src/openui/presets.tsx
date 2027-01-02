@@ -163,7 +163,7 @@ function formatMetricFromLive(
           tone: statusToTone(factories[0].status),
         };
       }
-      return { value: `${factories.length} 个工厂`, tone: "info" };
+      return { value: `${factories.length} 个项目`, tone: "info" };
     }
     case "orche.live": {
       const lanes = result.data.lanes;
@@ -701,7 +701,7 @@ export function FactoryLiveCard(props: FactoryLiveCardProps) {
     return queryLiveRef(`orche.live${suffix}`, props.liveSource);
   };
 
-  const heading = () => props.title ?? (props.factoryId ? `工厂实时 · ${props.factoryId}` : "工厂实时态势");
+  const heading = () => props.title ?? (props.factoryId ? `项目实时 · ${props.factoryId}` : "项目实时态势");
 
   return (
     <View

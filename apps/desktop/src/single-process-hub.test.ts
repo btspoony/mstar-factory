@@ -2000,8 +2000,8 @@ test("interactive dispatch sends the composed task after the readiness wait and 
   expect(sent).toContain("[redacted]");
   expect(sent).not.toContain("supersecretvalue123");
   expect(sent).toContain("提交规矩: 提交前先跑定向测试");
-  expect(sent).toContain("pm（研发 / session_role=pm）: claude");
-  expect(sent).toContain("mgr（管理 / session_role=mgr）: opencode");
+  expect(sent).toContain("pm（项目经理 / session_role=pm）: claude");
+  expect(sent).toContain("mgr（验证管家 / session_role=mgr）: opencode");
   expect(sent).toContain("未设置模型偏好");
   expect(sent).toContain("/opt/mind/mstar-factory-mind mcp");
   expect(sent).toContain("factory_mind_ask");
@@ -9949,7 +9949,7 @@ test("template dispatch delivers the composed task as initial message and verifi
     expect(templateSpec.task).toContain("[redacted]");
     expect(templateSpec.task).not.toContain("supersecretvalue123");
     expect(templateSpec.task).toContain("提交规矩: 提交前先跑定向测试");
-    expect(templateSpec.task).toContain("pm（研发 / session_role=pm）: claude");
+    expect(templateSpec.task).toContain("pm（项目经理 / session_role=pm）: claude");
     expect(templateSpec.task).toContain("/opt/mind/mstar-factory-mind mcp");
     expect(templateSpec.task).toContain("MINDCORE_MIND_ID=factory:factory-1");
     expect(templateFake.calls.some((call) => call.method === "sendToWorker")).toBe(false);
