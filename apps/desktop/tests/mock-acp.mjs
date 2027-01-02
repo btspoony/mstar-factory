@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Minimal stdio ACP JSON-RPC 2.0 mock for the Layer 2 agents-hub integration test.
 // Default mode streams thought and text chunks then ends the turn; --mode=hang
-// holds the prompt until session/cancel and then answers with a cancelled stop.
+// emits one thought frame once the prompt is active, then holds until
+// session/cancel and answers with a cancelled stop.
 import { createInterface } from "node:readline";
 
 const mode = process.argv.includes("--mode=hang") ? "hang" : "stream";
@@ -53,6 +54,7 @@ function handlePrompt(id, params) {
       respond(id, { stopReason: "cancelled" });
     } else {
       pendingPromptId = id;
+      notifyThought(session, "Waiting for cancel.");
     }
     return;
   }

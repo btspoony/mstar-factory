@@ -1,5 +1,5 @@
 /**
- * Official 26-entry agent registry consumed directly from agents-hub 0.7.0
+ * Official 26-entry agent registry consumed directly from agents-hub 0.7.1
  * static harness metadata. Only product display labels and Chinese guidance
  * fallbacks live here; transports, order and install/login hints stay upstream.
  */

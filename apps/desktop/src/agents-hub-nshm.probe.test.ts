@@ -66,8 +66,14 @@ test(
         timeoutMs: 10_000,
       });
       try {
-        const pending = hangSession.turn({ prompt: "wait for cancel" }, () => {});
-        await Promise.resolve();
+        let markActive = () => {};
+        const turnActive = new Promise<void>((resolveActive) => {
+          markActive = resolveActive;
+        });
+        const pending = hangSession.turn({ prompt: "wait for cancel" }, (frame) => {
+          if (frame.kind === "thought") markActive();
+        });
+        await turnActive;
         await hangSession.cancel();
         const outcome = await pending;
         expect(outcome.stop.reason).toBe("cancelled");
