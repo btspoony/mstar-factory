@@ -532,7 +532,7 @@ test("HubSettingsView unified settings groups engine, model, nickname, appearanc
   await app.press("id:toggle-detail-mode");
   await app.waitUntil(() => joined().includes("实时连接已就绪"), { timeout: 10000 });
   expect(app.texts()).toContain("驱动与设置");
-  expect(joined()).toContain("Mindcore 0.6.2");
+  expect(joined()).toContain("Mindcore 0.7.0");
 
   expect(app.shows("id:appearance-license")).toBe(false);
   await app.press("id:appearance-license-toggle");
@@ -589,7 +589,7 @@ test("HubSettingsView renders the unified page when no optional host props are s
   await app.waitUntil(() => app.texts().includes("实时同步已就绪"), { timeout: 10000 });
   await app.press("id:toggle-detail-mode");
   await app.waitUntil(() => app.texts().includes("驱动与设置"), { timeout: 10000 });
-  expect(app.texts().join("\n")).toContain("Mindcore 0.6.2");
+  expect(app.texts().join("\n")).toContain("Mindcore 0.7.0");
   expect(app.shows("id:settings-engine-name")).toBe(true);
   expect(app.shows("id:settings-model-summary")).toBe(true);
 
